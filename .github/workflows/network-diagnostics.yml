@@ -57,6 +57,61 @@ jobs:
         shell: bash
         run: sudo tailscale set --accept-routes=false
 
+      - name: Inspect tailnet connectivity
+        shell: bash
+        env:
+          TS_PI_IP: ${{ secrets.TS_PI_IP }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          target = os.environ["TS_PI_IP"]
+
+          def capture(args, timeout=10):
+              try:
+                  return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+              except (OSError, subprocess.TimeoutExpired):
+                  return None
+
+          status = capture(["tailscale", "status", "--json"])
+          try:
+              if status is None or status.returncode:
+                  raise ValueError()
+              data = json.loads(status.stdout)
+              print("Tailscale daemon: " + ("RUNNING" if data.get("BackendState") == "Running" else "NOT RUNNING"))
+              peers = (data.get("Peer") or {}).values()
+              peer = next((p for p in peers if target in (p.get("TailscaleIPs") or [])), None)
+              if peer is None:
+                  print("Pi peer: NOT VISIBLE")
+              else:
+                  online = peer.get("Online")
+                  print("Pi peer: VISIBLE, " + ("ONLINE" if online is True else "OFFLINE" if online is False else "UNKNOWN ONLINE STATE"))
+          except (ValueError, TypeError):
+              print("Tailscale status: UNAVAILABLE")
+
+          route = capture(["ip", "-j", "route", "get", target])
+          try:
+              if route is None or route.returncode:
+                  raise ValueError()
+              entries = json.loads(route.stdout)
+              print("Pi route via tailscale0: " + ("YES" if any(r.get("dev") == "tailscale0" for r in entries) else "NO"))
+          except (ValueError, TypeError):
+              print("Pi route: UNAVAILABLE")
+
+          probe = capture(["tailscale", "ping", "--c=3", "--timeout=5s", "--until-direct=false", target], timeout=25)
+          if probe is None:
+              print("Tailscale transport probe: UNAVAILABLE")
+          else:
+              output = (probe.stdout + probe.stderr).lower()
+              if "pong from" in output:
+                  mode = "RELAY" if "via derp" in output or "via peer-relay" in output else "DIRECT OR UNKNOWN"
+                  print("Tailscale transport probe: PASS (" + mode + ")")
+              else:
+                  print("Tailscale transport probe: NO PONG (exit " + str(probe.returncode) + ")")
+          PY
+
       - name: Check ICMP to Pi
         shell: bash
         env:
@@ -96,6 +151,7 @@ jobs:
           PY
 
       - name: Check runner DNS and HTTPS
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
