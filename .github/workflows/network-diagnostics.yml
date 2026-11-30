@@ -159,3 +159,84 @@ jobs:
           echo "Runner DNS: PASS"
           curl --fail --silent --show-error --connect-timeout 10 --max-time 20 https://example.com/ --output /dev/null
           echo "Runner HTTPS: PASS (runner internet, no exit node)"
+
+      - name: Record runner public IP privately
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          curl -4 --fail --silent --show-error --connect-timeout 10 --max-time 20 https://www.cloudflare.com/cdn-cgi/trace > "$RUNNER_TEMP/pi-baseline-trace"
+
+      - name: Select approved Pi exit node
+        shell: bash
+        env:
+          TS_PI_IP: ${{ secrets.TS_PI_IP }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, sys, time
+          target = os.environ["TS_PI_IP"]
+          for attempt in range(12):
+              data = json.loads(subprocess.check_output(["tailscale", "status", "--json"], text=True, timeout=10))
+              peer = next((p for p in (data.get("Peer") or {}).values() if target in (p.get("TailscaleIPs") or [])), {})
+              if peer.get("ExitNodeOption") and peer.get("Online"):
+                  break
+              time.sleep(5)
+          else:
+              sys.exit("Pi exit node: not approved, not visible, or offline")
+          result = subprocess.run(["sudo", "tailscale", "set", "--exit-node=" + target, "--exit-node-allow-lan-access=false"], capture_output=True, text=True, timeout=20)
+          if result.returncode:
+              sys.exit("Pi exit node selection: FAIL")
+          print("Pi approved exit node: SELECTED")
+          PY
+
+      - name: Verify Pi egress and connection stability
+        shell: bash
+        env:
+          TS_PI_IP: ${{ secrets.TS_PI_IP }}
+        run: |
+          python3 - <<'PY'
+          import ipaddress, json, os, pathlib, subprocess, sys, time
+          def run(args):
+              p = subprocess.run(args, capture_output=True, text=True, timeout=25)
+              if p.returncode:
+                  sys.exit("Network probe: FAIL (output withheld)")
+              return p.stdout
+          def trace(text):
+              return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+          baseline = trace(pathlib.Path(os.environ["RUNNER_TEMP"], "pi-baseline-trace").read_text())
+          ipaddress.IPv4Address(baseline["ip"])
+          expected_ip = None
+          for attempt in range(3):
+              status = json.loads(run(["tailscale", "status", "--json"]))
+              selected = status.get("ExitNodeStatus") or {}
+              if os.environ["TS_PI_IP"] not in selected.get("TailscaleIPs", []) or not selected.get("Online"):
+                  sys.exit("Selected Pi exit node: FAIL")
+              routes = json.loads(run(["ip", "-j", "route", "get", "1.1.1.1"]))
+              if not any(r.get("dev") == "tailscale0" for r in routes):
+                  sys.exit("Internet route via tailscale0: FAIL")
+              run(["getent", "ahostsv4", "example.com"])
+              run(["curl", "-4", "--fail", "--silent", "--show-error", "--connect-timeout", "10", "--max-time", "20", "https://example.com/", "--output", "/dev/null"])
+              result = trace(run(["curl", "-4", "--fail", "--silent", "--show-error", "--connect-timeout", "10", "--max-time", "20", "https://www.cloudflare.com/cdn-cgi/trace"]))
+              ipaddress.IPv4Address(result["ip"])
+              if result["ip"] == baseline["ip"]:
+                  sys.exit("Public IP change: FAIL")
+              if result.get("loc") != "VN":
+                  sys.exit("Vietnam egress country: FAIL")
+              if expected_ip is not None and result["ip"] != expected_ip:
+                  sys.exit("Stable public IP: FAIL")
+              expected_ip = result["ip"]
+              print(f"Pi exit probe {attempt + 1}/3: PASS (route, DNS, HTTPS, changed IP, country VN)")
+              if attempt < 2:
+                  time.sleep(10)
+          print("Short connection stability: PASS; public IP withheld")
+          PY
+
+      - name: Restore runner routing
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          if command -v tailscale >/dev/null 2>&1; then
+            sudo tailscale set --exit-node= || true
+          fi
+          rm -f "$RUNNER_TEMP/pi-baseline-trace"
