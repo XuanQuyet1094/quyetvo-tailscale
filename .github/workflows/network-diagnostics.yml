@@ -1,0 +1,101 @@
+name: Pi network diagnostics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+
+concurrency:
+  group: pi-network-diagnostics
+  cancel-in-progress: false
+
+jobs:
+  diagnostics:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check required configuration
+        shell: bash
+        env:
+          TS_CLIENT_ID: ${{ secrets.TS_OIDC_CLIENT_ID }}
+          TS_AUDIENCE: ${{ secrets.TS_OIDC_AUDIENCE }}
+          TS_PI_IP: ${{ secrets.TS_PI_IP }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TS_CLIENT_ID" || -z "$TS_AUDIENCE" ]]; then
+            echo "::error::Missing Tailscale OIDC configuration"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import ipaddress
+          import os
+          import sys
+
+          try:
+              target = ipaddress.IPv4Address(os.environ["TS_PI_IP"])
+              assert target in ipaddress.IPv4Network("100.64.0.0/10")
+          except (ValueError, AssertionError):
+              sys.exit("Missing or invalid TS_PI_IP configuration")
+          print("Configuration: PASS")
+          PY
+
+      - name: Join tailnet with OIDC
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OIDC_CLIENT_ID }}
+          audience: ${{ secrets.TS_OIDC_AUDIENCE }}
+          tags: tag:ci-network-test
+          args: --accept-routes=false --accept-dns=false
+          use-cache: 'false'
+          retry: '2'
+          timeout: '1m'
+          log-mode: quiet
+
+      - name: Check ICMP to Pi
+        shell: bash
+        env:
+          TS_PI_IP: ${{ secrets.TS_PI_IP }}
+        run: |
+          set -euo pipefail
+          for attempt in {1..12}; do
+            if ping -I tailscale0 -c 2 -W 3 "$TS_PI_IP" >/dev/null 2>&1; then
+              echo "Pi ICMP: PASS (attempt $attempt)"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Pi ICMP did not respond within the retry window"
+          exit 1
+
+      - name: Check unexpected TCP connectivity
+        shell: bash
+        env:
+          TS_PI_IP: ${{ secrets.TS_PI_IP }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import socket
+          import sys
+
+          target = os.environ["TS_PI_IP"]
+          unexpected = False
+          for port in (22, 443):
+              try:
+                  with socket.create_connection((target, port), timeout=5):
+                      print(f"TCP {port}: UNEXPECTEDLY REACHABLE")
+                      unexpected = True
+              except OSError:
+                  print(f"TCP {port}: not reachable (ACL policy test still required)")
+          sys.exit(1 if unexpected else 0)
+          PY
+
+      - name: Check runner DNS and HTTPS
+        shell: bash
+        run: |
+          set -euo pipefail
+          getent ahostsv4 example.com >/dev/null
+          echo "Runner DNS: PASS"
+          curl --fail --silent --show-error --connect-timeout 10 --max-time 20 https://example.com/ --output /dev/null
+          echo "Runner HTTPS: PASS (runner internet, no exit node)"
