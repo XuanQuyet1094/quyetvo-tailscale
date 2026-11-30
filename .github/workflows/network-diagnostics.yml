@@ -208,10 +208,15 @@ jobs:
           ipaddress.IPv4Address(baseline["ip"])
           expected_ip = None
           for attempt in range(3):
-              status = json.loads(run(["tailscale", "status", "--json"]))
-              selected = status.get("ExitNodeStatus") or {}
-              if os.environ["TS_PI_IP"] not in selected.get("TailscaleIPs", []) or not selected.get("Online"):
-                  sys.exit("Selected Pi exit node: FAIL")
+              for sync in range(15):
+                  status = json.loads(run(["tailscale", "status", "--json"]))
+                  peer = next((p for p in (status.get("Peer") or {}).values() if os.environ["TS_PI_IP"] in (p.get("TailscaleIPs") or [])), {})
+                  selected = status.get("ExitNodeStatus") or {}
+                  if peer.get("ID") and selected.get("ID") == peer["ID"] and selected.get("Online"):
+                      break
+                  time.sleep(1)
+              else:
+                  sys.exit("Selected Pi exit node: FAIL (device ID or online state)")
               routes = json.loads(run(["ip", "-j", "route", "get", "1.1.1.1"]))
               if not any(r.get("dev") == "tailscale0" for r in routes):
                   sys.exit("Internet route via tailscale0: FAIL")
