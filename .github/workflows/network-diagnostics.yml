@@ -7,6 +7,7 @@ on:
         description: 'Continuous network test duration (minutes)'
         type: choice
         options:
+          - '5'
           - '30'
           - '60'
         default: '30'
@@ -206,7 +207,7 @@ jobs:
           DURATION_MINUTES: ${{ inputs.duration_minutes }}
         run: |
           python3 - <<'PY'
-          import ipaddress, json, os, pathlib, subprocess, sys, time
+          import ipaddress, json, os, pathlib, statistics, subprocess, sys, time
           def run(args):
               p = subprocess.run(args, capture_output=True, text=True, timeout=25)
               if p.returncode:
@@ -218,9 +219,10 @@ jobs:
           ipaddress.IPv4Address(baseline["ip"])
           expected_ip = None
           duration = int(os.environ["DURATION_MINUTES"])
-          if duration not in (30, 60):
+          if duration not in (5, 30, 60):
               sys.exit("Invalid duration")
           started = time.monotonic()
+          https_timings_ms = []
           for attempt in range(duration + 1):
               remaining = started + attempt * 60 - time.monotonic()
               if remaining > 0:
@@ -238,7 +240,10 @@ jobs:
               if not any(r.get("dev") == "tailscale0" for r in routes):
                   sys.exit("Internet route via tailscale0: FAIL")
               run(["getent", "ahostsv4", "example.com"])
+              https_started = time.monotonic()
               run(["curl", "-4", "--fail", "--silent", "--show-error", "--connect-timeout", "10", "--max-time", "20", "https://example.com/", "--output", "/dev/null"])
+              https_ms = round((time.monotonic() - https_started) * 1000)
+              https_timings_ms.append(https_ms)
               result = trace(run(["curl", "-4", "--fail", "--silent", "--show-error", "--connect-timeout", "10", "--max-time", "20", "https://www.cloudflare.com/cdn-cgi/trace"]))
               ipaddress.IPv4Address(result["ip"])
               if result["ip"] == baseline["ip"]:
@@ -249,8 +254,9 @@ jobs:
                   sys.exit("Stable public IP: FAIL")
               expected_ip = result["ip"]
               relay = "RELAY" if peer.get("Relay") and not peer.get("CurAddr") else "DIRECT OR UNKNOWN"
-              print(f"Pi exit probe {attempt + 1}/{duration + 1}: PASS (route, DNS, HTTPS, changed IP, country VN; transport {relay})", flush=True)
+              print(f"Pi exit probe {attempt + 1}/{duration + 1}: PASS (route, DNS, HTTPS, changed IP, country VN; transport {relay}; HTTPS {https_ms} ms)", flush=True)
           print(f"Connection stability: PASS ({duration} minutes, {duration + 1} probes); public IP withheld")
+          print(f"HTTPS probe elapsed time (ms): min={min(https_timings_ms)}, median={statistics.median(https_timings_ms):.0f}, max={max(https_timings_ms)}")
           PY
 
       - name: Restore runner routing
