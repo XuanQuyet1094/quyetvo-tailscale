@@ -26,11 +26,12 @@ function command(args, timeout = 15000) {
 }
 function check() {
   const ip = process.env.TS_PI_IP;
-  if (isIP(ip) !== 4 || !ip.startsWith('100.')) throw new Error('Invalid Pi tailnet address');
+  const octets = (ip || '').split('.').map(Number);
+  if (isIP(ip) !== 4 || octets[0] !== 100 || octets[1] < 64 || octets[1] > 127) throw new Error('Invalid Pi tailnet address');
   const status = JSON.parse(command(['tailscale', 'status', '--json']));
   const peer = Object.values(status.Peer || {}).find(p => (p.TailscaleIPs || []).includes(ip));
   if (status.BackendState !== 'Running' || !peer?.Online || !peer.ExitNodeOption) throw new Error('Pi unavailable or exit node not approved');
-  command(['tailscale', 'ping', '--c=2', '--timeout=5s', ip]);
+  command(['tailscale', 'ping', '--c=2', '--timeout=5s', '--until-direct=false', ip]);
   command(['sudo', 'tailscale', 'set', '--exit-node=' + ip, '--exit-node-allow-lan-access=false']);
   try {
     const active = JSON.parse(command(['tailscale', 'status', '--json'])).ExitNodeStatus;
