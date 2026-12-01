@@ -65,25 +65,37 @@ function required(name, env = process.env) {
   if (!String(env[name] || '').trim()) throw new Error(`Missing configuration: ${name}`);
 }
 async function preflight() {
-  for (const name of ['ACCOUNT_EMAIL','REWARDS_PRIVATE_REPO','REWARDS_STATE_TOKEN','PRIVATE_REPO_TOKEN',
-    'TELEGRAM_BOT_TOKEN','TELEGRAM_CHAT_ID','TS_PI_IP','TS_OIDC_CLIENT_ID','TS_OIDC_AUDIENCE']) required(name);
-  if (!process.env.ACCOUNT_PASSWORD && !process.env.ACCOUNT_TOTP_SECRET) throw new Error('Missing account authentication credentials');
-  if (process.env.ACCOUNT_TOTP_SECRET && !/^[A-Z2-7]+=*$/.test(process.env.ACCOUNT_TOTP_SECRET.replace(/\s/g,'').toUpperCase())) throw new Error('Invalid TOTP setup key');
-  if (process.env.REWARDS_PRIVATE_REPO === process.env.REWARDS_SOURCE_REPO) throw new Error('Source and state repositories must differ');
-  await state.requirePrivateReports();
-  const ctx = state.reportContext();
-  const probe = `/contents/probes/preflight-${ctx.runId}-${ctx.attempt}-${randomUUID()}.json`;
-  const written = await state.api(probe,{method:'PUT',body:JSON.stringify({branch:privateBranch,message:'Check private report write access',content:Buffer.from('{"probe":true}').toString('base64')})});
-  await state.api(probe,{method:'DELETE',body:JSON.stringify({branch:privateBranch,sha:written.content.sha,message:'Remove report preflight probe'})});
-  required('REWARDS_SOURCE_REPO');
-  const source = await fetch(`https://api.github.com/repos/${process.env.REWARDS_SOURCE_REPO}`,{headers:{Authorization:`Bearer ${process.env.PRIVATE_REPO_TOKEN}`,Accept:'application/vnd.github+json'},signal:AbortSignal.timeout(20000)});
-  if (!source.ok || (await source.json()).private !== true) throw new Error('Private source checkout access unavailable');
-  for (const method of ['getMe','getChat']) {
-    const response = await fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/${method}`,{
-      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(method === 'getChat' ? {chat_id:process.env.TELEGRAM_CHAT_ID} : {}),signal:AbortSignal.timeout(20000)});
-    if (!response.ok || (await response.json()).ok !== true) throw new Error('Telegram configuration check failed');
+  let check = 'required configuration';
+  try {
+    for (const name of ['ACCOUNT_EMAIL','REWARDS_PRIVATE_REPO','REWARDS_STATE_TOKEN','PRIVATE_REPO_TOKEN',
+      'TELEGRAM_BOT_TOKEN','TELEGRAM_CHAT_ID','TS_PI_IP','TS_OIDC_CLIENT_ID','TS_OIDC_AUDIENCE']) required(name);
+    check = 'account authentication format';
+    if (!process.env.ACCOUNT_PASSWORD && !process.env.ACCOUNT_TOTP_SECRET) throw new Error('Missing account authentication credentials');
+    if (process.env.ACCOUNT_TOTP_SECRET && !/^[A-Z2-7]+=*$/.test(process.env.ACCOUNT_TOTP_SECRET.replace(/\s/g,'').toUpperCase())) throw new Error('Invalid TOTP setup key');
+    if (process.env.REWARDS_PRIVATE_REPO === process.env.REWARDS_SOURCE_REPO) throw new Error('Source and state repositories must differ');
+    check = 'private state repository access';
+    await state.requirePrivateReports();
+    const ctx = state.reportContext();
+    const probe = `/contents/probes/preflight-${ctx.runId}-${ctx.attempt}-${randomUUID()}.json`;
+    check = 'private state write';
+    const written = await state.api(probe,{method:'PUT',body:JSON.stringify({branch:privateBranch,message:'Check private report write access',content:Buffer.from('{"probe":true}').toString('base64')})});
+    check = 'private state probe cleanup';
+    await state.api(probe,{method:'DELETE',body:JSON.stringify({branch:privateBranch,sha:written.content.sha,message:'Remove report preflight probe'})});
+    check = 'private source repository access';
+    required('REWARDS_SOURCE_REPO');
+    const source = await fetch(`https://api.github.com/repos/${process.env.REWARDS_SOURCE_REPO}`,{headers:{Authorization:`Bearer ${process.env.PRIVATE_REPO_TOKEN}`,Accept:'application/vnd.github+json'},signal:AbortSignal.timeout(20000)});
+    if (!source.ok || (await source.json()).private !== true) throw new Error('Private source checkout access unavailable');
+    check = 'Telegram bot and chat access';
+    for (const method of ['getMe','getChat']) {
+      const response = await fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/${method}`,{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(method === 'getChat' ? {chat_id:process.env.TELEGRAM_CHAT_ID} : {}),signal:AbortSignal.timeout(20000)});
+      if (!response.ok || (await response.json()).ok !== true) throw new Error('Telegram configuration check failed');
+    }
+    console.log('Preflight passed; private storage, source and Telegram access verified.');
+  } catch (error) {
+    console.error(`::error::Preflight failed during ${check}.`);
+    throw error;
   }
-  console.log('Preflight passed; private storage, source and Telegram access verified.');
 }
 function expiredLogPaths(tree, now = new Date(), keepDays = 3) {
   if (tree.truncated) throw new Error('Incomplete private tree; cleanup refused');
