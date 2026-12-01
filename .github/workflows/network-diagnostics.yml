@@ -454,6 +454,7 @@ jobs:
           JOB_STATUS: ${{ job.status }}
         run: node automation/.github/scripts/rewards-state.cjs finish
       - name: Save private account report
+        id: prepare_report
         if: always() && steps.claim.outputs.run == 'true'
         env:
           ACCOUNT_EMAIL: ${{ secrets[format('ACCOUNT_{0}_EMAIL', matrix.account)] }}
@@ -464,11 +465,22 @@ jobs:
           BOT_OUTCOME: ${{ steps.bot.outcome }}
           JOB_STATUS: ${{ job.status }}
         run: node automation/.github/scripts/rewards-runner.cjs prepare-report
+      - name: Deliver saved account notification
+        if: always() && steps.prepare_report.outcome == 'success'
+        env:
+          REWARDS_PRIVATE_REPO: ${{ secrets.REWARDS_PRIVATE_REPO }}
+          REWARDS_STATE_TOKEN: ${{ secrets.REWARDS_STATE_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: node automation/.github/scripts/rewards-runner.cjs report
       - name: Cleanup account credentials
         if: always() && steps.window.outputs.run == 'true'
         run: |
           rm -f "$REPORT_PATH" "$BOT_DIR/.env" "$BOT_DIR/config.json"
           rm -rf "$BOT_DIR/sessions" "$BOT_DIR/diagnostics" "$RUNNER_TEMP/rewards-private"
+      - name: Random rest before next account
+        if: always() && steps.claim.outputs.run == 'true' && inputs.run_mode != 'test'
+        run: node automation/.github/scripts/rewards-runner.cjs rest
       - name: Preserve bot failure status
         if: steps.bot.outcome == 'failure'
         run: exit 1
