@@ -45,6 +45,37 @@ function check() {
     command(['sudo', 'tailscale', 'set', '--exit-node=']);
   }
 }
+function enter() {
+  const ip = process.env.TS_PI_IP;
+  const octets = (ip || '').split('.').map(Number);
+  if (isIP(ip) !== 4 || octets[0] !== 100 || octets[1] < 64 || octets[1] > 127) throw new Error('Invalid Pi tailnet address');
+  const baseline = command(['curl', '-4', '--fail', '--silent', '--show-error', '--max-time', '20', 'https://www.cloudflare.com/cdn-cgi/trace'], 25000);
+  const original = /^ip=(.+)$/m.exec(baseline)?.[1];
+  if (isIP(original) !== 4) throw new Error('Runner baseline unavailable');
+  const status = JSON.parse(command(['tailscale', 'status', '--json']));
+  const peer = Object.values(status.Peer || {}).find(p => (p.TailscaleIPs || []).includes(ip));
+  if (status.BackendState !== 'Running' || !peer?.Online || !peer.ExitNodeOption) throw new Error('Pi unavailable or exit node not approved');
+  command(['tailscale', 'ping', '--c=2', '--timeout=5s', '--until-direct=false', ip]);
+  command(['sudo', 'tailscale', 'set', '--accept-routes=false', '--exit-node=' + ip, '--exit-node-allow-lan-access=false']);
+  try {
+    const active = JSON.parse(command(['tailscale', 'status', '--json'])).ExitNodeStatus;
+    if (!active?.Online || active.ID !== peer.ID) throw new Error('Pi exit node selection failed');
+    const routes = JSON.parse(command(['ip', '-j', 'route', 'get', '1.1.1.1']));
+    if (!routes.some(r => r.dev === 'tailscale0')) throw new Error('Internet route does not use tailscale0');
+    const trace = command(['curl', '-4', '--fail', '--silent', '--show-error', '--max-time', '25', 'https://www.cloudflare.com/cdn-cgi/trace'], 30000);
+    const egress = /^ip=(.+)$/m.exec(trace)?.[1];
+    if (isIP(egress) !== 4 || egress === original || !/^loc=VN$/m.test(trace)) throw new Error('Pi egress verification failed');
+    for (const url of ['https://rewards.bing.com/', 'https://www.bing.com/'])
+      command(['curl', '-4', '--fail', '--silent', '--show-error', '--location', '--connect-timeout', '15', '--max-time', '45', url, '--output', '/dev/null'], 50000);
+    console.log('Pi egress verified: tailnet route, changed IPv4, Vietnam location and Rewards HTTPS; IP withheld');
+  } catch (error) {
+    command(['sudo', 'tailscale', 'set', '--exit-node=']);
+    throw error;
+  }
+}
+function leave() {
+  command(['sudo', 'tailscale', 'set', '--exit-node=']);
+}
 async function report() {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chat = process.env.TELEGRAM_CHAT_ID;
@@ -65,7 +96,7 @@ async function report() {
 }
 if (require.main === module) {
   const task = process.argv[2];
-  Promise.resolve().then(() => task === 'check' ? check() : task === 'report' ? report() : Promise.reject(new Error('Unknown task')))
+  Promise.resolve().then(() => task === 'check' ? check() : task === 'enter' ? enter() : task === 'leave' ? leave() : task === 'report' ? report() : Promise.reject(new Error('Unknown task')))
     .catch(e => {console.error(e.message); process.exitCode = 1;});
 }
 module.exports = {splitReport};

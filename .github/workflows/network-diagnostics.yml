@@ -9,6 +9,11 @@ on:
         options: ['extended', 'health']
         default: 'extended'
         required: true
+      run_mode:
+        description: 'Rewards mode, or leave network checks only'
+        type: choice
+        options: ['network_only', 'morning', 'retry', 'reconcile', 'test']
+        default: 'network_only'
       duration_minutes:
         description: 'Continuous network test duration (minutes)'
         type: choice
@@ -26,6 +31,7 @@ on:
 permissions:
   id-token: write
   contents: read
+  actions: read
 
 concurrency:
   group: pi-network-diagnostics
@@ -33,7 +39,7 @@ concurrency:
 
 jobs:
   diagnostics:
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.check_type == 'extended'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.run_mode == 'network_only' && inputs.check_type == 'extended'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
@@ -280,7 +286,7 @@ jobs:
           rm -f "$RUNNER_TEMP/pi-baseline-trace"
 
   health:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' && inputs.check_type == 'health' || github.event_name == 'schedule' && vars.PI_SESSION_ENABLED == 'true')
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' && inputs.run_mode == 'network_only' && inputs.check_type == 'health' || github.event_name == 'schedule' && vars.PI_SESSION_ENABLED == 'true' && vars.REWARDS_ENABLED != 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -315,3 +321,184 @@ jobs:
           CHECK_STATUS: ${{ steps.check.outcome }}
           EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: node .github/scripts/pi-session.cjs report
+
+  plan_rewards:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' && inputs.run_mode != 'network_only' || github.event_name == 'schedule' && vars.REWARDS_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    outputs:
+      date: ${{ steps.plan.outputs.date }}
+      mode: ${{ steps.plan.outputs.mode }}
+      run: ${{ steps.plan.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - id: plan
+        env:
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          INPUT_MODE: ${{ inputs.run_mode == 'test' && 'morning' || inputs.run_mode }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/rewards-schedule.cjs plan
+
+  rewards:
+    needs: plan_rewards
+    if: needs.plan_rewards.outputs.run == 'true'
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        account: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      RUN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.run_mode == 'test' && 'test' || needs.plan_rewards.outputs.mode }}
+      RUN_DATE: ${{ needs.plan_rewards.outputs.date }}
+      ACCOUNT_SLOT: ${{ matrix.account }}
+      BOT_DIR: ${{ github.workspace }}/bot
+      REPORT_PATH: ${{ github.workspace }}/rewards-result.json
+      RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Checkout automation
+        if: inputs.run_mode != 'test' || matrix.account == 1
+        uses: actions/checkout@v4
+        with:
+          path: automation
+          persist-credentials: false
+      - name: Setup Node 24
+        if: inputs.run_mode != 'test' || matrix.account == 1
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check daily window
+        if: inputs.run_mode != 'test' || matrix.account == 1
+        id: window
+        run: node automation/.github/scripts/rewards-schedule.cjs window
+      - name: Verify independent configuration
+        if: steps.window.outputs.run == 'true'
+        env:
+          ACCOUNT_EMAIL: ${{ secrets[format('ACCOUNT_{0}_EMAIL', matrix.account)] }}
+          ACCOUNT_PASSWORD: ${{ secrets[format('ACCOUNT_{0}_PASSWORD', matrix.account)] }}
+          ACCOUNT_TOTP_SECRET: ${{ secrets[format('ACCOUNT_{0}_TOTP_SECRET', matrix.account)] }}
+          REWARDS_PRIVATE_REPO: ${{ secrets.REWARDS_PRIVATE_REPO }}
+          REWARDS_SOURCE_REPO: ${{ secrets.REWARDS_SOURCE_REPO }}
+          REWARDS_STATE_TOKEN: ${{ secrets.REWARDS_STATE_TOKEN }}
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TS_PI_IP: ${{ secrets.TS_PI_IP }}
+          TS_OIDC_CLIENT_ID: ${{ secrets.TS_OIDC_CLIENT_ID }}
+          TS_OIDC_AUDIENCE: ${{ secrets.TS_OIDC_AUDIENCE }}
+        run: node automation/.github/scripts/rewards-operations.cjs preflight
+      - name: Join tailnet with trusted OIDC workflow
+        if: steps.window.outputs.run == 'true'
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
+        with:
+          oauth-client-id: ${{ secrets.TS_OIDC_CLIENT_ID }}
+          audience: ${{ secrets.TS_OIDC_AUDIENCE }}
+          tags: tag:ci-network-test
+          args: --accept-dns=false
+          use-cache: 'false'
+          retry: '2'
+          timeout: '1m'
+          log-mode: quiet
+      - name: Select and verify Pi exit node
+        if: steps.window.outputs.run == 'true'
+        env:
+          TS_PI_IP: ${{ secrets.TS_PI_IP }}
+        run: node automation/.github/scripts/pi-session.cjs enter
+      - name: Reserve private daily attempt
+        id: claim
+        if: steps.window.outputs.run == 'true'
+        env:
+          REWARDS_PRIVATE_REPO: ${{ secrets.REWARDS_PRIVATE_REPO }}
+          REWARDS_STATE_TOKEN: ${{ secrets.REWARDS_STATE_TOKEN }}
+        run: node automation/.github/scripts/rewards-state.cjs claim
+      - name: Checkout pinned private bot
+        if: steps.claim.outputs.run == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.REWARDS_SOURCE_REPO }}
+          ref: 7a1d333ada11dd87acb06a03a0262e1f974d1faa
+          path: bot
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+      - name: Install browser and build
+        if: steps.claim.outputs.run == 'true'
+        timeout-minutes: 15
+        run: node automation/.github/scripts/rewards-operations.cjs build
+      - name: Configure account
+        if: steps.claim.outputs.run == 'true'
+        run: node automation/.github/scripts/rewards-runner.cjs configure
+      - name: Execute Rewards activities
+        if: steps.claim.outputs.run == 'true'
+        id: bot
+        continue-on-error: true
+        env:
+          ACCOUNT_EMAIL: ${{ secrets[format('ACCOUNT_{0}_EMAIL', matrix.account)] }}
+          ACCOUNT_PASSWORD: ${{ secrets[format('ACCOUNT_{0}_PASSWORD', matrix.account)] }}
+          ACCOUNT_TOTP_SECRET: ${{ secrets[format('ACCOUNT_{0}_TOTP_SECRET', matrix.account)] }}
+          ACCOUNT_RECOVERY_EMAIL: ${{ secrets[format('ACCOUNT_{0}_RECOVERY_EMAIL', matrix.account)] }}
+        run: node automation/.github/scripts/rewards-runner.cjs run
+      - name: Restore runner routing
+        if: always() && steps.window.outputs.run == 'true'
+        run: sudo tailscale set --exit-node= || true
+      - name: Persist private state
+        if: always() && steps.claim.outputs.run == 'true'
+        env:
+          REWARDS_PRIVATE_REPO: ${{ secrets.REWARDS_PRIVATE_REPO }}
+          REWARDS_STATE_TOKEN: ${{ secrets.REWARDS_STATE_TOKEN }}
+          STATE_STORED: ${{ steps.claim.outputs.stored }}
+          JOB_STATUS: ${{ job.status }}
+        run: node automation/.github/scripts/rewards-state.cjs finish
+      - name: Save private account report
+        if: always() && steps.claim.outputs.run == 'true'
+        env:
+          ACCOUNT_EMAIL: ${{ secrets[format('ACCOUNT_{0}_EMAIL', matrix.account)] }}
+          REWARDS_PRIVATE_REPO: ${{ secrets.REWARDS_PRIVATE_REPO }}
+          REWARDS_STATE_TOKEN: ${{ secrets.REWARDS_STATE_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BOT_OUTCOME: ${{ steps.bot.outcome }}
+          JOB_STATUS: ${{ job.status }}
+        run: node automation/.github/scripts/rewards-runner.cjs prepare-report
+      - name: Cleanup account credentials
+        if: always() && steps.window.outputs.run == 'true'
+        run: |
+          rm -f "$REPORT_PATH" "$BOT_DIR/.env" "$BOT_DIR/config.json"
+          rm -rf "$BOT_DIR/sessions" "$BOT_DIR/diagnostics" "$RUNNER_TEMP/rewards-private"
+      - name: Preserve bot failure status
+        if: steps.bot.outcome == 'failure'
+        run: exit 1
+
+  summary_rewards:
+    needs: [plan_rewards, rewards]
+    if: always() && needs.plan_rewards.outputs.run == 'true' && inputs.run_mode != 'test'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Send one session report as Telegram text
+        env:
+          REWARDS_PRIVATE_REPO: ${{ secrets.REWARDS_PRIVATE_REPO }}
+          REWARDS_STATE_TOKEN: ${{ secrets.REWARDS_STATE_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_MODE: ${{ needs.plan_rewards.outputs.mode }}
+          RUN_DATE: ${{ needs.plan_rewards.outputs.date }}
+          JOB_RESULTS: '{}'
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ACCOUNT_1_EMAIL: ${{ secrets.ACCOUNT_1_EMAIL }}
+          ACCOUNT_2_EMAIL: ${{ secrets.ACCOUNT_2_EMAIL }}
+          ACCOUNT_3_EMAIL: ${{ secrets.ACCOUNT_3_EMAIL }}
+          ACCOUNT_4_EMAIL: ${{ secrets.ACCOUNT_4_EMAIL }}
+          ACCOUNT_5_EMAIL: ${{ secrets.ACCOUNT_5_EMAIL }}
+          ACCOUNT_6_EMAIL: ${{ secrets.ACCOUNT_6_EMAIL }}
+        run: node .github/scripts/rewards-runner.cjs summary
