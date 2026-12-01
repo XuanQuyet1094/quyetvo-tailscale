@@ -3,6 +3,12 @@ name: Pi network diagnostics
 on:
   workflow_dispatch:
     inputs:
+      check_type:
+        description: 'Short session health or extended network diagnostics'
+        type: choice
+        options: ['extended', 'health']
+        default: 'extended'
+        required: true
       duration_minutes:
         description: 'Continuous network test duration (minutes)'
         type: choice
@@ -12,9 +18,14 @@ on:
           - '60'
         default: '30'
         required: true
+  schedule:
+    - cron: '17 18 * * *' # 01:17 Vietnam
+    - cron: '37 4 * * *'  # 11:37 Vietnam
+    - cron: '17 8 * * *'  # 15:17 Vietnam
 
 permissions:
   id-token: write
+  contents: read
 
 concurrency:
   group: pi-network-diagnostics
@@ -22,7 +33,7 @@ concurrency:
 
 jobs:
   diagnostics:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.check_type == 'extended'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
@@ -267,3 +278,40 @@ jobs:
             sudo tailscale set --exit-node= || true
           fi
           rm -f "$RUNNER_TEMP/pi-baseline-trace"
+
+  health:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' && inputs.check_type == 'health' || github.event_name == 'schedule' && vars.PI_SESSION_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Join tailnet
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OIDC_CLIENT_ID }}
+          audience: ${{ secrets.TS_OIDC_AUDIENCE }}
+          tags: tag:ci-network-test
+          args: --accept-dns=false
+          use-cache: 'false'
+          retry: '2'
+          timeout: '1m'
+          log-mode: quiet
+      - name: Check Pi route and connectivity
+        id: check
+        env:
+          TS_PI_IP: ${{ secrets.TS_PI_IP }}
+        run: node .github/scripts/pi-session.cjs check
+      - name: Send one session report
+        if: always()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CHECK_STATUS: ${{ steps.check.outcome }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+        run: node .github/scripts/pi-session.cjs report
