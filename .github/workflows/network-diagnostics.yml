@@ -392,6 +392,26 @@ jobs:
           TS_OIDC_CLIENT_ID: ${{ secrets.TS_OIDC_CLIENT_ID }}
           TS_OIDC_AUDIENCE: ${{ secrets.TS_OIDC_AUDIENCE }}
         run: node automation/.github/scripts/rewards-operations.cjs preflight
+      - name: Checkout pinned private bot
+        if: steps.window.outputs.run == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.REWARDS_SOURCE_REPO }}
+          ref: 7a1d333ada11dd87acb06a03a0262e1f974d1faa
+          path: bot
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+      - name: Install browser and build
+        if: steps.window.outputs.run == 'true'
+        timeout-minutes: 15
+        run: node automation/.github/scripts/rewards-operations.cjs build
+      - name: Save private setup log
+        id: setup_log
+        if: always() && steps.window.outputs.run == 'true'
+        env:
+          REWARDS_PRIVATE_REPO: ${{ secrets.REWARDS_PRIVATE_REPO }}
+          REWARDS_STATE_TOKEN: ${{ secrets.REWARDS_STATE_TOKEN }}
+        run: node automation/.github/scripts/rewards-state.cjs save-setup-log
       - name: Join tailnet with trusted OIDC workflow
         if: steps.window.outputs.run == 'true'
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
@@ -416,19 +436,6 @@ jobs:
           REWARDS_PRIVATE_REPO: ${{ secrets.REWARDS_PRIVATE_REPO }}
           REWARDS_STATE_TOKEN: ${{ secrets.REWARDS_STATE_TOKEN }}
         run: node automation/.github/scripts/rewards-state.cjs claim
-      - name: Checkout pinned private bot
-        if: steps.claim.outputs.run == 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ secrets.REWARDS_SOURCE_REPO }}
-          ref: 7a1d333ada11dd87acb06a03a0262e1f974d1faa
-          path: bot
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          persist-credentials: false
-      - name: Install browser and build
-        if: steps.claim.outputs.run == 'true'
-        timeout-minutes: 15
-        run: node automation/.github/scripts/rewards-operations.cjs build
       - name: Configure account
         if: steps.claim.outputs.run == 'true'
         run: node automation/.github/scripts/rewards-runner.cjs configure
@@ -452,6 +459,7 @@ jobs:
           REWARDS_STATE_TOKEN: ${{ secrets.REWARDS_STATE_TOKEN }}
           STATE_STORED: ${{ steps.claim.outputs.stored }}
           JOB_STATUS: ${{ job.status }}
+          SETUP_LOG_PATH: ${{ steps.setup_log.outputs.path }}
         run: node automation/.github/scripts/rewards-state.cjs finish
       - name: Save private account report
         id: prepare_report
