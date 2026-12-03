@@ -160,7 +160,7 @@ test('setup logs can be saved before a daily attempt is claimed', async () => {
     });
     const folder = path.join(tmp, 'rewards-private');
     fs.mkdirSync(folder, {recursive: true});
-    fs.writeFileSync(path.join(folder, 'setup-account-1.log'), 'redacted setup output\\n');
+    fs.writeFileSync(path.join(folder, 'setup-account-1.log'), 'redacted setup output\n');
     global.fetch = async (url, options = {}) => {
       const pathname = new URL(url).pathname;
       if (options.method === 'PUT') {
@@ -173,9 +173,9 @@ test('setup logs can be saved before a daily attempt is claimed', async () => {
     };
     await require('./rewards-state.cjs').saveSetupLog();
     assert.equal(savedPath, '/repos/example/private-state/contents/setup-logs/2026-12-03/account-1-run-47017106528-attempt-2.log');
-    assert.equal(savedContent, 'redacted setup output\\n');
+    assert.equal(savedContent, 'redacted setup output\n');
     assert.equal(fs.readFileSync(process.env.GITHUB_OUTPUT, 'utf8'),
-      'path=setup-logs/2026-12-03/account-1-run-47017106528-attempt-2.log\\n');
+      'path=setup-logs/2026-12-03/account-1-run-47017106528-attempt-2.log\n');
   } finally {
     global.fetch = oldFetch;
     for (const key of Object.keys(process.env)) if (!(key in previous)) delete process.env[key];
