@@ -288,13 +288,13 @@ async function finish() {
   try { result = JSON.parse(fs.readFileSync(process.env.REPORT_PATH, 'utf8')); }
   catch { result = {status: 'failed', errorCode: process.env.JOB_STATUS === 'cancelled' ? 'CANCELLED' : 'SETUP_FAILED'}; }
   if (result.accountId !== undefined && Number(result.accountId) !== ctx.slot) throw new Error('Wrong account result');
-  let logPath = null, setupLogPath = null;
-  try { setupLogPath = await uploadPrivateLog(ctx, 'setup'); }
-  catch { console.warn('::warning::Private setup log upload failed; bot execution will not be repeated.'); }
+  let logPath = null, setupLogPath = process.env.SETUP_LOG_PATH || null;
+  if (!setupLogPath) {
+    try { setupLogPath = await uploadPrivateLog(ctx, 'setup'); }
+    catch { console.warn('::warning::Private setup log upload failed; bot execution will not be repeated.'); }
+  }
   try { logPath = await uploadPrivateLog(ctx); }
   catch { console.error('Private bot log upload failed; private status will still be saved.'); }
-  try { await uploadPrivateLog(ctx, 'setup'); }
-  catch { console.error('Private setup log upload failed; status will still be saved.'); }
   state[ctx.mode] = {...entry, ...stateResult(result), ...(ctx.mode === 'app-test' ? {checkInVerified: result.appCheckInVerified === true} : {}), ...(ctx.mode === 'app-auth-probe' ? {authVerified: result.appAuthVerified === true} : {}), ...(logPath ? {logPath} : {}), ...(setupLogPath ? {setupLogPath} : {}), finishedAt: new Date().toISOString()};
   if (result.tasks) state[ctx.mode].tasks = taskStatus.tasks(result.tasks);
   state[ctx.mode].requiredTasks=taskStatus.completion(result.tasks,result.requiredTasks).required;
@@ -308,6 +308,14 @@ async function finish() {
   if (result.searchEvidence) state[ctx.mode].searchEvidence=require('./rewards-search-evidence.cjs').normalize(result.searchEvidence);
   await put(ctx, state, sha);
   console.log(logPath ? 'Private result and redacted bot log saved to rewards-state.' : 'Private result saved; bot log was not available.');
+}
+
+async function saveSetupLog() {
+  const ctx = context();
+  const location = await uploadPrivateLog(ctx, 'setup');
+  if (!location) throw new Error('Private setup log was not available');
+  output('path', location);
+  console.log('Private setup log saved.');
 }
 
 function reportContext(env = process.env) {
@@ -374,11 +382,12 @@ async function readPrivateReports(jobs) {
   return result;
 }
 
-module.exports = {DAILY_POINTS_TARGET, needsPointsReview, dailyPointsReview, dailySearchReview, dailyTaskReview, retryable, eligible, stateResult, claim, finish, savePrivateReport, readPrivateReports,
+module.exports = {DAILY_POINTS_TARGET, needsPointsReview, dailyPointsReview, dailySearchReview, dailyTaskReview, retryable, eligible, stateResult, claim, finish, saveSetupLog, savePrivateReport, readPrivateReports,
   api, requirePrivateReports, reportContext, safeReport};
 if (require.main === module) {
   const task = process.argv[2] === 'claim' ? claim :
     process.argv[2] === 'finish' ? finish :
+    process.argv[2] === 'save-setup-log' ? saveSetupLog :
     process.argv[2] === 'upload-log' ? async () => {
       const ctx = context();
       if (ctx.mode !== 'diagnostic') throw new Error('upload-log is only for diagnostic runs');
