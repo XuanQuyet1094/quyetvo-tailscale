@@ -146,6 +146,44 @@ test('one controlled transport probe remains available after a failed check-in, 
  }finally{global.fetch=oldFetch;for(const key of Object.keys(process.env))if(!(key in previous))delete process.env[key];Object.assign(process.env,previous);fs.rmSync(dir,{recursive:true,force:true});}
 });
 
+
+test('setup logs can be saved before a daily attempt is claimed', async () => {
+  const previous = {...process.env}, oldFetch = global.fetch;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'setup-log-state-'));
+  let savedPath = null, savedContent = null;
+  try {
+    Object.assign(process.env, {
+      RUN_DATE: '2026-12-03', ACCOUNT_SLOT: '1', RUN_MODE: 'test',
+      RUNNER_TEMP: tmp, REWARDS_PRIVATE_REPO: 'example/private-state',
+      REWARDS_STATE_TOKEN: 'synthetic', GITHUB_RUN_ID: '47017106528',
+      GITHUB_RUN_ATTEMPT: '2', GITHUB_OUTPUT: path.join(tmp, 'output')
+    });
+    const folder = path.join(tmp, 'rewards-private');
+    fs.mkdirSync(folder, {recursive: true});
+    fs.writeFileSync(path.join(folder, 'setup-account-1.log'), 'redacted setup output\\n');
+    global.fetch = async (url, options = {}) => {
+      const pathname = new URL(url).pathname;
+      if (options.method === 'PUT') {
+        const payload = JSON.parse(options.body);
+        savedPath = pathname;
+        savedContent = Buffer.from(payload.content, 'base64').toString('utf8');
+        return {ok: true, status: 201, json: async () => ({content: {path: pathname}})};
+      }
+      return {ok: false, status: 404, json: async () => ({message: 'Not Found'})};
+    };
+    await require('./rewards-state.cjs').saveSetupLog();
+    assert.equal(savedPath, '/repos/example/private-state/contents/setup-logs/2026-12-03/account-1-run-47017106528-attempt-2.log');
+    assert.equal(savedContent, 'redacted setup output\\n');
+    assert.equal(fs.readFileSync(process.env.GITHUB_OUTPUT, 'utf8'),
+      'path=setup-logs/2026-12-03/account-1-run-47017106528-attempt-2.log\\n');
+  } finally {
+    global.fetch = oldFetch;
+    for (const key of Object.keys(process.env)) if (!(key in previous)) delete process.env[key];
+    Object.assign(process.env, previous);
+    fs.rmSync(tmp, {recursive: true, force: true});
+  }
+});
+
 test('private reports stay scoped to this run and never contain identity', async () => {
   const prev = {...process.env}, oldFetch = global.fetch;
   const {savePrivateReport, readPrivateReports} = require('./rewards-state.cjs');
