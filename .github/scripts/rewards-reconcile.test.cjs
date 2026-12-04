@@ -4,7 +4,7 @@ const status=require('./rewards-tasks.cjs'),schedule=require('./rewards-schedule
 test('evening schedule uses Vietnam date, closes in the same day, and does not reopen morning',()=>{
  const env={GITHUB_EVENT_NAME:'schedule',EVENT_SCHEDULE:schedule.RECONCILE};
  assert.deepEqual(schedule.planRun(env,'2026-10-07T11:17:00Z',Date.parse('2026-10-07T11:17:00Z')),{date:'2026-10-07',mode:'reconcile',run:true});
- assert.equal(schedule.planRun(env,'2026-10-07T11:17:00Z',Date.parse('2026-10-07T15:11:00Z')).run,false);
+ assert.equal(schedule.planRun(env,'2026-10-07T11:17:00Z',Date.parse('2026-10-07T23:26:00+07:00')).run,false);
  assert.equal(schedule.planRun(env,'2026-10-07T11:17:00Z',Date.parse('2026-10-08T11:17:00Z')).run,false);
  assert.equal(schedule.planRun({...env,EVENT_SCHEDULE:schedule.MORNING},'2026-10-07T11:17:00Z',Date.parse('2026-10-07T11:17:00Z')).run,false);
 });
