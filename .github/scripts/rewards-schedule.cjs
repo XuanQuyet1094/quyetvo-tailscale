@@ -13,7 +13,7 @@ function deadline(date, mode, env = process.env) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) throw new Error('Invalid run date');
   if (require('./rewards-api-benchmark.cjs').authorized(date, mode, env)) return require('./rewards-api-benchmark.cjs').END;
   // Login-only diagnosis has no earning workers; it may finish before the same-day midnight.
-  return Date.parse(date + (mode === 'diagnostic' || mode === 'app-read-test' || lateReconcile(date, mode, env) ? 'T23:59:30+07:00' : 'T22:30:00+07:00'));
+  return Date.parse(date + (mode === 'diagnostic' || mode === 'app-read-test' || lateReconcile(date, mode, env) ? 'T23:59:30+07:00' : 'T23:45:00+07:00'));
 }
 function canStart(date, now = Date.now(), mode, env = process.env) {
   return date === dateVN(now) && deadline(date, mode, env) - now >= (lateReconcile(date, mode, env) ? 10 : mode === 'app-read-test' ? 5 : mode === 'reconcile' ? 20 : 90) * 60000;
@@ -28,7 +28,8 @@ function planRun(env, createdAt, now = Date.now()) {
   if (!['morning', 'retry', 'reconcile'].includes(mode)) throw new Error('Invalid mode');
   const local = new Date(now + 7 * 3600000);
   const minutes = local.getUTCHours() * 60 + local.getUTCMinutes();
-  const inWindow = !scheduled || (mode === 'morning' ? minutes >= 77 && minutes < 600 : mode === 'reconcile' ? minutes >= 917 && minutes < 1330 : minutes >= 697 && minutes <= 1260);
+  const firstMinute = mode === 'morning' ? 77 : mode === 'reconcile' ? 917 : 697;
+  const inWindow = !scheduled || (minutes >= firstMinute && (mode !== 'morning' || minutes < 600));
   return {date, mode, run: canStart(date, now, mode) && inWindow};
 }
 async function plan(env = process.env, fetchFn = fetch, now = Date.now()) {

@@ -11,7 +11,10 @@ test('UTC cron maps to correct Vietnam date and mode', () => {
 });
 test('late scheduled starts are skipped even on the same date', () => {
   assert.equal(planRun(env(MORNING), '2026-10-05T18:17:00Z', at('10:00:00')).run, false);
-  assert.equal(planRun(env(RETRY), '2026-10-06T04:37:00Z', at('21:01:00')).run, false);
+  assert.equal(planRun(env(RETRY), '2026-10-06T04:37:00Z', at('22:15:00')).run, true);
+  assert.equal(planRun(env(RETRY), '2026-10-06T04:37:00Z', at('22:15:01')).run, false);
+  assert.equal(planRun(env(RECONCILE), '2026-10-06T08:17:00Z', at('23:25:00')).run, true);
+  assert.equal(planRun(env(RECONCILE), '2026-10-06T08:17:00Z', at('23:25:01')).run, false);
   assert.equal(planRun(env(MORNING), '2026-10-06T16:42:00Z', at('23:42:00')).run, false);
 });
 test('queued run across midnight retains original date and is not started', () => {
@@ -21,21 +24,24 @@ test('queued run across midnight retains original date and is not started', () =
 });
 test('remaining daily budget refuses late accounts without reducing a full morning run', () => {
   assert.equal(canStart('2026-10-06', at('02:17:00')), true);
-  assert.equal(canStart('2026-10-06', at('21:00:00')), true);
-  assert.equal(canStart('2026-10-06', at('21:00:01')), false);
+  assert.equal(canStart('2026-10-06', at('22:15:00')), true);
+  assert.equal(canStart('2026-10-06', at('22:15:01')), false);
+  assert.equal(canStart('2026-10-06', at('23:25:00'), 'reconcile'), true);
+  assert.equal(canStart('2026-10-06', at('23:25:01'), 'reconcile'), false);
   assert.equal(canStart('2026-10-05', at('02:17:00')), false);
-  assert.equal(deadline('2026-10-06'), at('22:30:00'));
+  assert.equal(deadline('2026-10-06'), at('23:45:00'));
 });
 test('manual runs preserve selected mode but cannot bypass date or daily deadline', () => {
   const manual = {GITHUB_EVENT_NAME: 'workflow_dispatch', INPUT_MODE: 'retry'};
   assert.equal(planRun(manual, '2026-10-06T04:00:00Z', at('11:00:00')).run, true);
-  assert.equal(planRun(manual, '2026-10-06T04:00:00Z', at('21:01:00')).run, false);
+  assert.equal(planRun(manual, '2026-10-06T04:00:00Z', at('22:15:00')).run, true);
+  assert.equal(planRun(manual, '2026-10-06T04:00:00Z', at('22:15:01')).run, false);
   assert.throws(() => planRun(env('0 8 * * *'), '2026-10-06T08:00:00Z', at('15:00:00')));
 });
 test('late login-only diagnosis does not extend any earning window or scheduled mode', () => {
   assert.equal(deadline('2026-10-06', 'diagnostic'), at('23:59:30'));
   for (const mode of ['morning', 'retry', 'reconcile', 'test', 'app-test'])
-    assert.equal(deadline('2026-10-06', mode), at('22:30:00'));
+    assert.equal(deadline('2026-10-06', mode), at('23:45:00'));
   assert.throws(() => planRun({GITHUB_EVENT_NAME: 'workflow_dispatch', INPUT_MODE: 'diagnostic'},
     '2026-10-06T15:42:00Z', at('22:42:00')), /Invalid mode/);
 });
@@ -60,7 +66,7 @@ test('expired account is refused before spawning a process and keeps original re
   } finally {fs.rmSync(dir, {recursive: true, force: true});}
 });
 test('late claim performs no private API request and consumes no attempt', async (t) => {
-  t.mock.method(Date, 'now', () => at('21:00:01'));
+  t.mock.method(Date, 'now', () => at('22:15:01'));
   const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'schedule-claim-')), prev = {...process.env};
   try {

@@ -11,7 +11,7 @@ const proof=[...['desktop','mobile'].flatMap(p=>[event(r.PROOF_RUN,'SESSION-GENE
 test('manual repair is restricted to account2/date/first attempt, normal daily budget and explicit current proof',()=>{
   assert.equal(r.authorized(scope,now),true);assert.equal(r.eligible(saved,logs,proof,now),true);
   for(const c of [{ACCOUNT_SLOT:'3'},{RUN_DATE:'2026-11-04'},{RUN_MODE:'retry'},{GITHUB_RUN_ATTEMPT:'2'},{ACCOUNT_2_REPAIR_APPROVED:''}])assert.equal(r.authorized({...scope,...c},now),false);
-  assert.equal(r.authorized(scope,Date.parse(r.DATE+'T22:10:01+07:00')),false);
+  assert.equal(r.authorized(scope,Date.parse(r.DATE+'T23:25:01+07:00')),false);
   assert.equal(r.eligible(saved,logs,proof,Date.parse(r.DATE+'T14:00:00+07:00')),false);
 });
 test('old claims, genuine activity, stale/partial/other-account proof and any earlier reconciliation fail closed',()=>{

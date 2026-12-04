@@ -11,7 +11,7 @@ test('benchmark approval is only one account/date/mode with a 30-minute same-day
  assert.equal(b.canStart(scope,at('22:58:00')),true);assert.equal(b.canStart(scope,at('23:29:31')),false);
  for(const change of [{ACCOUNT_SLOT:'3'},{RUN_DATE:'2026-11-03'},{API_BENCHMARK_DATE:''},{RUN_MODE:'morning'}]){
   const e={...scope,...change};assert.equal(b.canStart(e,at('22:58:00')),false);
-  assert.equal(s.deadline(e.RUN_DATE,e.RUN_MODE,e),Date.parse(e.RUN_DATE+'T22:30:00+07:00'));
+  assert.equal(s.deadline(e.RUN_DATE,e.RUN_MODE,e),Date.parse(e.RUN_DATE+'T23:45:00+07:00'));
  }
  assert.equal(s.deadline(b.DATE,b.MODE,scope),b.END);
  assert.equal(b.canStart(scope,Date.parse('2026-11-03T00:00:00+07:00')),false);

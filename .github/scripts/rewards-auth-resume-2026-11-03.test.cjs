@@ -14,7 +14,7 @@ test('post-update retry is bounded to this account/date, fresh TOTP proof, first
   assert.equal(resume.authorized(scope,now),true);
   for (const change of [{ACCOUNT_SLOT:'1'},{RUN_DATE:'2026-11-04'},{RUN_MODE:'morning'},{AUTH_RESUME_APPROVED:''},{GITHUB_RUN_ATTEMPT:'2'}])
     assert.equal(resume.authorized({...scope,...change},now),false);
-  assert.equal(resume.authorized(scope,at('21:00:01')),false);
+  assert.equal(resume.authorized(scope,at('22:15:01')),false);
   assert.equal(resume.verifiedAuthorization(saved,oldLog,loginLog,now),true);
   assert.equal(resume.verifiedAuthorization(saved,oldLog,loginLog,at('13:16:00')),false);
 });
