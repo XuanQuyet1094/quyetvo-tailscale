@@ -6,6 +6,15 @@ const os = require('node:os');
 const path = require('node:path');
 const {retryable, eligible, stateResult, claim} = require('./rewards-state.cjs');
 const createDiagnostics = require('./rewards-diagnostics.cjs');
+test('state errors distinguish missing setup logs from storage access failures without leaking raw details', () => {
+  const {failureLabel} = require('./rewards-state.cjs');
+  assert.equal(failureLabel(new Error('Private setup log was not available')), 'SETUP_LOG_UNAVAILABLE');
+  assert.equal(failureLabel(new Error('State API status 403')), 'HTTP_403');
+  assert.equal(failureLabel(new Error('State API status 404')), 'HTTP_404');
+  assert.equal(failureLabel(Object.assign(new Error('private URL and token'), {name: 'TimeoutError'})), 'TIMEOUT');
+  assert.equal(failureLabel(new Error('https://api.github.com/private/repo?token=secret')), 'STATE_OPERATION_FAILED');
+  assert.equal(failureLabel(new Error('State API status 403 secret-token')), 'STATE_OPERATION_FAILED');
+});
 test('TOTP failures remain diagnosable privately and never retry after an earlier network error', () => {
   const diagnostic={stage:null,loginState:null,errors:[]};
   const diagnose=createDiagnostics(diagnostic);

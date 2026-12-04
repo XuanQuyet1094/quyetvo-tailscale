@@ -62,39 +62,103 @@ async function deliver(key, send) {
   return deliverRoute(notificationRoute(key),send);
 }
 function required(name, env = process.env) {
-  if (!String(env[name] || '').trim()) throw new Error(`Missing configuration: ${name}`);
+  if (!String(env[name] || '').trim()) throw preflightError('MISSING_CONFIGURATION');
 }
-async function preflight() {
+const preflightCodes = new Set(['MISSING_CONFIGURATION','ACCOUNT_AUTH_MISSING','TOTP_INVALID',
+  'SAME_REPOSITORY','SOURCE_REPOSITORY_INVALID','STATE_NOT_PRIVATE','SOURCE_NOT_PRIVATE',
+  'TIMEOUT','NETWORK_ERROR','INVALID_RESPONSE','API_REJECTED','UNKNOWN_ERROR']);
+function preflightError(code, retryAfterSeconds) {
+  const error = Object.assign(new Error(code),{preflightCode:code});
+  if (Number.isSafeInteger(retryAfterSeconds) && retryAfterSeconds > 0) error.retryAfterMs = retryAfterSeconds * 1000;
+  return error;
+}
+function preflightCode(error) {
+  const code = error?.preflightCode;
+  if (preflightCodes.has(code) || /^HTTP_[1-5]\d\d$/.test(code || '')) return code;
+  const status = /^State API status ([1-5]\d\d)$/.exec(error?.message || '');
+  if (status) return 'HTTP_' + status[1];
+  if (['TimeoutError','AbortError'].includes(error?.name) ||
+      ['ETIMEDOUT','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT'].includes(error?.cause?.code)) return 'TIMEOUT';
+  if (error instanceof TypeError || ['ECONNRESET','ECONNREFUSED','ENOTFOUND','EAI_AGAIN','UND_ERR_SOCKET'].includes(error?.cause?.code)) return 'NETWORK_ERROR';
+  return 'UNKNOWN_ERROR';
+}
+function transientPreflight(code) {
+  return ['TIMEOUT','NETWORK_ERROR','INVALID_RESPONSE','HTTP_408','HTTP_425','HTTP_429'].includes(code) || /^HTTP_5\d\d$/.test(code);
+}
+async function preflightRead(check, operation, sleep) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try { return await operation(); }
+    catch (error) {
+      const code = preflightCode(error);
+      const delay = Math.max(attempt * 1500,error?.retryAfterMs || 0);
+      // Respect rate limits without leaving a runner waiting indefinitely.
+      if (attempt === 3 || !transientPreflight(code) || delay > 10000) throw error;
+      console.warn(`::warning::Preflight ${check}: ${code}; retrying read-only check (${attempt}/3).`);
+      await sleep(delay);
+    }
+  }
+}
+async function preflightJson(response) {
+  if (!response.ok) {
+    let retryAfter;
+    if (response.status === 429) {
+      const header = response.headers?.get?.('retry-after');
+      if (/^\d+$/.test(header || '')) retryAfter = Number(header);
+      try {
+        const body = await response.json();
+        if (Number.isSafeInteger(body?.parameters?.retry_after)) retryAfter = Math.max(retryAfter || 0,body.parameters.retry_after);
+      } catch { /* An error response body never enters diagnostics. */ }
+    }
+    throw preflightError(Number.isInteger(response.status) && response.status >= 100 && response.status < 600 ? 'HTTP_' + response.status : 'INVALID_RESPONSE',retryAfter);
+  }
+  try { return await response.json(); }
+  catch (error) {
+    if (['TIMEOUT','NETWORK_ERROR'].includes(preflightCode(error))) throw error;
+    throw preflightError('INVALID_RESPONSE');
+  }
+}
+async function preflight({fetchFn = fetch, sleep = ms => new Promise(resolve => setTimeout(resolve,ms))} = {}) {
   let check = 'required configuration';
   try {
     for (const name of ['ACCOUNT_EMAIL','REWARDS_PRIVATE_REPO','REWARDS_STATE_TOKEN','PRIVATE_REPO_TOKEN',
       'TELEGRAM_BOT_TOKEN','TELEGRAM_CHAT_ID','TS_PI_IP','TS_OIDC_CLIENT_ID','TS_OIDC_AUDIENCE']) required(name);
     check = 'account authentication format';
-    if (!process.env.ACCOUNT_PASSWORD && !process.env.ACCOUNT_TOTP_SECRET) throw new Error('Missing account authentication credentials');
-    if (process.env.ACCOUNT_TOTP_SECRET && !/^[A-Z2-7]+=*$/.test(process.env.ACCOUNT_TOTP_SECRET.replace(/\s/g,'').toUpperCase())) throw new Error('Invalid TOTP setup key');
-    if (process.env.REWARDS_PRIVATE_REPO === process.env.REWARDS_SOURCE_REPO) throw new Error('Source and state repositories must differ');
-    check = 'private state repository access';
-    await state.requirePrivateReports();
+    if (!process.env.ACCOUNT_PASSWORD && !process.env.ACCOUNT_TOTP_SECRET) throw preflightError('ACCOUNT_AUTH_MISSING');
+    if (process.env.ACCOUNT_TOTP_SECRET && !/^[A-Z2-7]+=*$/.test(process.env.ACCOUNT_TOTP_SECRET.replace(/\s/g,'').toUpperCase())) throw preflightError('TOTP_INVALID');
+    if (process.env.REWARDS_PRIVATE_REPO === process.env.REWARDS_SOURCE_REPO) throw preflightError('SAME_REPOSITORY');
+    check = 'private state repository read';
+    const repository = await preflightRead(check,() => state.api(''),sleep);
+    if (repository?.private !== true) throw preflightError('STATE_NOT_PRIVATE');
+    check = 'private state branch read';
+    await preflightRead(check,() => state.api(`/branches/${privateBranch}`),sleep);
     const ctx = state.reportContext();
     const probe = `/contents/probes/preflight-${ctx.runId}-${ctx.attempt}-${randomUUID()}.json`;
+    // Mutating probe requests are not retried blindly after an uncertain response.
     check = 'private state write';
     const written = await state.api(probe,{method:'PUT',body:JSON.stringify({branch:privateBranch,message:'Check private report write access',content:Buffer.from('{"probe":true}').toString('base64')})});
     check = 'private state probe cleanup';
     await state.api(probe,{method:'DELETE',body:JSON.stringify({branch:privateBranch,sha:written.content.sha,message:'Remove report preflight probe'})});
+    console.log('Private state access verified: repository privacy, branch read, write and probe cleanup.');
     check = 'private source repository access';
     required('REWARDS_SOURCE_REPO');
-    const source = await fetch(`https://api.github.com/repos/${process.env.REWARDS_SOURCE_REPO}`,{headers:{Authorization:`Bearer ${process.env.PRIVATE_REPO_TOKEN}`,Accept:'application/vnd.github+json'},signal:AbortSignal.timeout(20000)});
-    if (!source.ok || (await source.json()).private !== true) throw new Error('Private source checkout access unavailable');
-    check = 'Telegram bot and chat access';
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(process.env.REWARDS_SOURCE_REPO)) throw preflightError('SOURCE_REPOSITORY_INVALID');
+    const source = await preflightRead(check,async() => preflightJson(await fetchFn(`https://api.github.com/repos/${process.env.REWARDS_SOURCE_REPO}`,{headers:{Authorization:`Bearer ${process.env.PRIVATE_REPO_TOKEN}`,Accept:'application/vnd.github+json'},signal:AbortSignal.timeout(20000)})),sleep);
+    if (source?.private !== true) throw preflightError('SOURCE_NOT_PRIVATE');
     for (const method of ['getMe','getChat']) {
-      const response = await fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/${method}`,{
-        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(method === 'getChat' ? {chat_id:process.env.TELEGRAM_CHAT_ID} : {}),signal:AbortSignal.timeout(20000)});
-      if (!response.ok || (await response.json()).ok !== true) throw new Error('Telegram configuration check failed');
+      check = `Telegram ${method}`;
+      await preflightRead(check,async() => {
+        const body = await preflightJson(await fetchFn(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/${method}`,{
+          method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(method === 'getChat' ? {chat_id:process.env.TELEGRAM_CHAT_ID} : {}),signal:AbortSignal.timeout(20000)}));
+        if (body?.ok !== true) throw preflightError(Number.isInteger(body?.error_code) && body.error_code >= 400 && body.error_code < 600 ? 'HTTP_' + body.error_code : 'API_REJECTED',body?.parameters?.retry_after);
+      },sleep);
+      console.log(`Preflight Telegram ${method} passed.`);
     }
     console.log('Preflight passed; private storage, source and Telegram access verified.');
   } catch (error) {
-    console.error(`::error::Preflight failed during ${check}.`);
-    throw error;
+    const message = `Preflight failed during ${check}: ${preflightCode(error)}.`;
+    // Only fixed stage names and allowlisted codes reach public logs or callers.
+    console.error('::error::' + message);
+    throw new Error(message);
   }
 }
 function expiredLogPaths(tree, now = new Date(), keepDays = 3) {

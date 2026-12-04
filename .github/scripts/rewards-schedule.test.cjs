@@ -1,16 +1,16 @@
 'use strict';
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {MORNING, RETRY, RECONCILE, planRun, canStart, deadline} = require('./rewards-schedule.cjs');
+const {MORNING, RETRY, RECONCILE, dateVN, planRun, canStart, deadline} = require('./rewards-schedule.cjs');
 const at = time => Date.parse('2026-10-06T' + time + '+07:00');
 const env = cron => ({GITHUB_EVENT_NAME: 'schedule', EVENT_SCHEDULE: cron});
 test('UTC cron maps to correct Vietnam date and mode', () => {
-  assert.deepEqual(planRun(env(MORNING), '2026-10-05T18:17:00Z', at('01:20:00')),
+  assert.deepEqual(planRun(env(MORNING), '2026-10-05T17:17:00Z', at('00:20:00')),
     {date: '2026-10-06', mode: 'morning', run: true});
   assert.equal(planRun(env(RETRY), '2026-10-06T04:37:00Z', at('11:40:00')).mode, 'retry');
 });
 test('late scheduled starts are skipped even on the same date', () => {
-  assert.equal(planRun(env(MORNING), '2026-10-05T18:17:00Z', at('10:00:00')).run, false);
+  assert.equal(planRun(env(MORNING), '2026-10-05T17:17:00Z', at('10:00:00')).run, false);
   assert.equal(planRun(env(RETRY), '2026-10-06T04:37:00Z', at('22:15:00')).run, true);
   assert.equal(planRun(env(RETRY), '2026-10-06T04:37:00Z', at('22:15:01')).run, false);
   assert.equal(planRun(env(RECONCILE), '2026-10-06T08:17:00Z', at('23:25:00')).run, true);
@@ -83,9 +83,26 @@ test('late claim performs no private API request and consumes no attempt', async
 });
 
 
-test('all three new Vietnam start times are eligible and early starts are refused',()=>{
- for(const [cron,utc,local,early,mode] of [[MORNING,'2026-10-05T18:17:00Z','01:17:00','01:16:59','morning'],[RETRY,'2026-10-06T04:37:00Z','11:37:00','11:36:59','retry'],[RECONCILE,'2026-10-06T08:17:00Z','15:17:00','15:16:59','reconcile']]){
+test('all three Vietnam start times are eligible and early starts are refused',()=>{
+ for(const [cron,utc,local,early,mode] of [[MORNING,'2026-10-05T17:17:00Z','00:17:00','00:16:59','morning'],[RETRY,'2026-10-06T04:37:00Z','11:37:00','11:36:59','retry'],[RECONCILE,'2026-10-06T08:17:00Z','15:17:00','15:16:59','reconcile']]){
  assert.deepEqual(planRun(env(cron),utc,at(local)),{date:'2026-10-06',mode,run:true});
  assert.equal(planRun(env(cron),utc,at(early)).run,false);
  }
+});
+
+test('Vietnam day changes at midnight while the UTC date is still the previous day', () => {
+  assert.equal(MORNING, '17 17 * * *');
+  assert.equal(dateVN(Date.parse('2026-12-04T16:59:59Z')), '2026-12-04');
+  assert.equal(dateVN(Date.parse('2026-12-04T17:00:00Z')), '2026-12-05');
+  assert.deepEqual(planRun(env(MORNING), '2026-12-04T17:17:00Z', Date.parse('2026-12-04T17:17:00Z')),
+    {date: '2026-12-05', mode: 'morning', run: true});
+});
+
+test('a manual morning can start just after reset but cannot reuse the previous Vietnam day', () => {
+  const manual = {GITHUB_EVENT_NAME: 'workflow_dispatch', INPUT_MODE: 'morning'};
+  assert.deepEqual(planRun(manual, '2026-12-04T17:00:00Z', Date.parse('2026-12-04T17:00:01Z')),
+    {date: '2026-12-05', mode: 'morning', run: true});
+  assert.deepEqual(planRun(manual, '2026-12-04T16:59:59Z', Date.parse('2026-12-04T17:00:01Z')),
+    {date: '2026-12-04', mode: 'morning', run: false});
+  assert.equal(deadline('2026-12-05', 'morning'), Date.parse('2026-12-05T23:45:00+07:00'));
 });

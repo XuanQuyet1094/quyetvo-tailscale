@@ -1,6 +1,6 @@
 'use strict';
 const fs = require('node:fs');
-const MORNING = '17 18 * * *'; // 01:17 Vietnam
+const MORNING = '17 17 * * *'; // 00:17 Vietnam, after the local daily reset
 const RETRY = '37 4 * * *'; // 11:37 Vietnam
 const RECONCILE = '17 8 * * *'; // 15:17 Vietnam
 const RECONCILE_BACKUP = '17 12,13 * * *'; // 19:17 / 20:17 Vietnam, same one-per-day claim
@@ -28,7 +28,7 @@ function planRun(env, createdAt, now = Date.now()) {
   if (!['morning', 'retry', 'reconcile'].includes(mode)) throw new Error('Invalid mode');
   const local = new Date(now + 7 * 3600000);
   const minutes = local.getUTCHours() * 60 + local.getUTCMinutes();
-  const firstMinute = mode === 'morning' ? 77 : mode === 'reconcile' ? 917 : 697;
+  const firstMinute = mode === 'morning' ? 17 : mode === 'reconcile' ? 917 : 697;
   const inWindow = !scheduled || (minutes >= firstMinute && (mode !== 'morning' || minutes < 600));
   return {date, mode, run: canStart(date, now, mode) && inWindow};
 }

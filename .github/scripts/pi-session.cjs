@@ -24,64 +24,110 @@ const resultFile = path.join(process.env.RUNNER_TEMP || '/tmp', 'pi-session-resu
 function command(args, timeout = 15000) {
   return execFileSync(args[0], args.slice(1), {encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe']});
 }
-function check() {
-  const ip = process.env.TS_PI_IP;
+const READINESS_ATTEMPTS = 3;
+const READINESS_DELAY_MS = 5000;
+function probeError(stage) {
+  const error = new Error('Pi network check failed at ' + stage + '; connection details withheld.');
+  error.probeStage = stage;
+  return error;
+}
+function runProbe(run, stage, args, timeout) {
+  try { return run(args, timeout); } catch { throw probeError(stage); }
+}
+function jsonProbe(run, stage, args) {
+  try { return JSON.parse(runProbe(run, stage, args)); } catch { throw probeError(stage); }
+}
+function targetAddress(env) {
+  const ip = env.TS_PI_IP;
   const octets = (ip || '').split('.').map(Number);
-  if (isIP(ip) !== 4 || octets[0] !== 100 || octets[1] < 64 || octets[1] > 127) throw new Error('Invalid Pi tailnet address');
-  const status = JSON.parse(command(['tailscale', 'status', '--json']));
-  const peer = Object.values(status.Peer || {}).find(p => (p.TailscaleIPs || []).includes(ip));
-  if (status.BackendState !== 'Running' || !peer?.Online || !peer.ExitNodeOption) throw new Error('Pi unavailable or exit node not approved');
-  command(['tailscale', 'ping', '--c=2', '--timeout=5s', '--until-direct=false', ip]);
-  command(['sudo', 'tailscale', 'set', '--exit-node=' + ip, '--exit-node-allow-lan-access=false']);
-  try {
-    const active = JSON.parse(command(['tailscale', 'status', '--json'])).ExitNodeStatus;
-    if (!active?.Online || active.ID !== peer.ID) throw new Error('Pi exit node selection failed');
-    const routes = JSON.parse(command(['ip', '-j', 'route', 'get', '1.1.1.1']));
-    if (!routes.some(r => r.dev === 'tailscale0')) throw new Error('Internet route does not use tailscale0');
-    command(['curl', '-4', '--fail', '--silent', '--show-error', '--connect-timeout', '8', '--max-time', '20', 'https://example.com/', '--output', '/dev/null'], 25000);
-    fs.writeFileSync(resultFile, JSON.stringify({ok: true, checkedAt: new Date().toISOString()}), {mode: 0o600});
-    console.log('Pi session: route, exit node and HTTPS PASS');
-  } finally {
-    command(['sudo', 'tailscale', 'set', '--exit-node=']);
+  if (isIP(ip) !== 4 || octets[0] !== 100 || octets[1] < 64 || octets[1] > 127) throw probeError('pi-address-configuration');
+  return ip;
+}
+async function waitForReadiness(probe, {sleep, warn}, label) {
+  for (let attempt = 1; attempt <= READINESS_ATTEMPTS; attempt++) {
+    try { return probe(); } catch (error) {
+      const stage = error.probeStage || 'readiness';
+      if (attempt === READINESS_ATTEMPTS)
+        throw new Error('Pi ' + label + ' failed after ' + attempt + ' attempts (stage: ' + stage + '); connection details withheld.');
+      warn('Pi ' + label + ' attempt ' + attempt + '/' + READINESS_ATTEMPTS + ' failed at ' + stage + '; retrying in 5 seconds.');
+      await sleep(READINESS_DELAY_MS);
+    }
   }
 }
-function enter() {
-  const ip = process.env.TS_PI_IP;
-  const octets = (ip || '').split('.').map(Number);
-  if (isIP(ip) !== 4 || octets[0] !== 100 || octets[1] < 64 || octets[1] > 127) throw new Error('Invalid Pi tailnet address');
-  const baseline = command(['curl', '-4', '--fail', '--silent', '--show-error', '--max-time', '20', 'https://www.cloudflare.com/cdn-cgi/trace'], 25000);
-  const original = /^ip=(.+)$/m.exec(baseline)?.[1];
-  if (isIP(original) !== 4) throw new Error('Runner baseline unavailable');
-  const status = JSON.parse(command(['tailscale', 'status', '--json']));
-  const peer = Object.values(status.Peer || {}).find(p => (p.TailscaleIPs || []).includes(ip));
-  if (status.BackendState !== 'Running' || !peer?.Online || !peer.ExitNodeOption) throw new Error('Pi unavailable or exit node not approved');
-  command(['tailscale', 'ping', '--c=2', '--timeout=5s', '--until-direct=false', ip]);
-  command(['sudo', 'tailscale', 'set', '--accept-routes=false', '--exit-node=' + ip, '--exit-node-allow-lan-access=false']);
+async function probeSession(keepExitNode, options = {}) {
+  const env = options.env || process.env;
+  const run = options.run || command;
+  const warn = options.warn || console.warn;
+  const info = options.info || console.log;
+  const sleep = options.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+  const ip = targetAddress(env);
+  let original;
+  if (keepExitNode) {
+    const baseline = runProbe(run, 'runner-baseline-https', ['curl', '-4', '--fail', '--silent', '--show-error', '--max-time', '20', 'https://www.cloudflare.com/cdn-cgi/trace'], 25000);
+    original = /^ip=(.+)$/m.exec(baseline)?.[1];
+    if (isIP(original) !== 4) throw probeError('runner-baseline-ipv4');
+  }
+  const peer = await waitForReadiness(() => {
+    const status = jsonProbe(run, 'tailnet-status', ['tailscale', 'status', '--json']);
+    if (status.BackendState !== 'Running') throw probeError('tailnet-running');
+    const candidate = Object.values(status.Peer || {}).find(p => (p.TailscaleIPs || []).includes(ip));
+    if (!candidate?.Online) throw probeError('pi-peer-online');
+    if (!candidate.ExitNodeOption) throw probeError('pi-exit-node-approved');
+    if (!candidate.ID) throw probeError('pi-peer-identity');
+    runProbe(run, 'pi-peer-ping', ['tailscale', 'ping', '--c=2', '--timeout=5s', '--until-direct=false', ip]);
+    return candidate;
+  }, {sleep, warn}, 'readiness');
+  let failure;
   try {
-    const active = JSON.parse(command(['tailscale', 'status', '--json'])).ExitNodeStatus;
-    if (!active?.Online || active.ID !== peer.ID) throw new Error('Pi exit node selection failed');
-    const routes = JSON.parse(command(['ip', '-j', 'route', 'get', '1.1.1.1']));
-    if (!routes.some(r => r.dev === 'tailscale0')) throw new Error('Internet route does not use tailscale0');
-    const trace = command(['curl', '-4', '--fail', '--silent', '--show-error', '--max-time', '25', 'https://www.cloudflare.com/cdn-cgi/trace'], 30000);
-    const egress = /^ip=(.+)$/m.exec(trace)?.[1];
-    if (isIP(egress) !== 4 || egress === original || !/^loc=VN$/m.test(trace)) throw new Error('Pi egress verification failed');
-    for (const url of ['https://rewards.bing.com/', 'https://www.bing.com/'])
-      command(['curl', '-4', '--fail', '--silent', '--show-error', '--location', '--connect-timeout', '15', '--max-time', '45', url, '--output', '/dev/null'], 50000);
-    console.log('Pi egress verified: tailnet route, changed IPv4, Vietnam location and Rewards HTTPS; IP withheld');
+    const setArgs = ['sudo', 'tailscale', 'set'];
+    if (keepExitNode) setArgs.push('--accept-routes=false');
+    runProbe(run, 'exit-node-selection', [...setArgs, '--exit-node=' + ip, '--exit-node-allow-lan-access=false']);
+    await waitForReadiness(() => {
+      const active = jsonProbe(run, 'exit-node-status', ['tailscale', 'status', '--json']).ExitNodeStatus;
+      if (!active?.Online || active.ID !== peer.ID) throw probeError('selected-exit-node-identity');
+      const routes = jsonProbe(run, 'internet-route', ['ip', '-j', 'route', 'get', '1.1.1.1']);
+      if (!Array.isArray(routes) || !routes.some(r => r.dev === 'tailscale0')) throw probeError('internet-route-tailscale0');
+    }, {sleep, warn}, 'route readiness');
+    if (keepExitNode) {
+      const trace = runProbe(run, 'pi-egress-https', ['curl', '-4', '--fail', '--silent', '--show-error', '--max-time', '25', 'https://www.cloudflare.com/cdn-cgi/trace'], 30000);
+      const egress = /^ip=(.+)$/m.exec(trace)?.[1];
+      if (isIP(egress) !== 4) throw probeError('pi-egress-ipv4');
+      if (egress === original) throw probeError('pi-egress-ipv4-change');
+      if (!/^loc=VN$/m.test(trace)) throw probeError('pi-egress-country-vn');
+      for (const [stage, url] of [['rewards-https', 'https://rewards.bing.com/'], ['bing-https', 'https://www.bing.com/']])
+        runProbe(run, stage, ['curl', '-4', '--fail', '--silent', '--show-error', '--location', '--connect-timeout', '15', '--max-time', '45', url, '--output', '/dev/null'], 50000);
+    } else {
+      runProbe(run, 'public-https', ['curl', '-4', '--fail', '--silent', '--show-error', '--connect-timeout', '8', '--max-time', '20', 'https://example.com/', '--output', '/dev/null'], 25000);
+      try {
+        (options.writeResult || (result => fs.writeFileSync(resultFile, JSON.stringify(result), {mode: 0o600})))({ok: true, checkedAt: new Date().toISOString()});
+      } catch { throw probeError('local-result-save'); }
+    }
   } catch (error) {
-    command(['sudo', 'tailscale', 'set', '--exit-node=']);
-    throw error;
+    failure = error;
+  } finally {
+    if (!keepExitNode || failure) {
+      try { runProbe(run, 'runner-route-restore', ['sudo', 'tailscale', 'set', '--exit-node=']); }
+      catch (error) {
+        if (failure) warn(error.message);
+        else failure = error;
+      }
+    }
   }
+  if (failure) throw failure;
+  info(keepExitNode ? 'Pi egress verified: tailnet route, changed IPv4, Vietnam location and Rewards HTTPS; IP withheld' : 'Pi session: route, exit node and HTTPS PASS');
 }
+async function check(options) { return probeSession(false, options); }
+async function enter(options) { return probeSession(true, options); }
 function leave() {
-  command(['sudo', 'tailscale', 'set', '--exit-node=']);
+  runProbe(command, 'runner-route-restore', ['sudo', 'tailscale', 'set', '--exit-node=']);
 }
 async function report() {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chat = process.env.TELEGRAM_CHAT_ID;
   if (!token && !chat) { console.log('Telegram is not configured; report skipped'); return; }
   if (!token || !chat) throw new Error('Incomplete Telegram configuration');
-  const schedule = {'17 18 * * *': 'sáng', '37 4 * * *': 'trưa', '17 8 * * *': 'tối'};
+  const {MORNING, RETRY, RECONCILE, RECONCILE_BACKUP} = require('./rewards-schedule.cjs');
+  const schedule = {[MORNING]: 'sáng', [RETRY]: 'trưa', [RECONCILE]: 'tối', [RECONCILE_BACKUP]: 'tối'};
   const session = schedule[process.env.EVENT_SCHEDULE] || 'thủ công';
   let result;
   try { result = JSON.parse(fs.readFileSync(resultFile, 'utf8')); } catch { result = {ok: false}; }
@@ -99,4 +145,4 @@ if (require.main === module) {
   Promise.resolve().then(() => task === 'check' ? check() : task === 'enter' ? enter() : task === 'leave' ? leave() : task === 'report' ? report() : Promise.reject(new Error('Unknown task')))
     .catch(e => {console.error(e.message); process.exitCode = 1;});
 }
-module.exports = {splitReport};
+module.exports = {splitReport, check, enter};

@@ -88,14 +88,137 @@ test('preflight verifies private write/read credentials and Telegram without sen
   try {
     Object.assign(process.env,{ACCOUNT_EMAIL:'synthetic@example.test',ACCOUNT_PASSWORD:'synthetic',REWARDS_PRIVATE_REPO:'example/private',REWARDS_STATE_TOKEN:'synthetic',PRIVATE_REPO_TOKEN:'synthetic',TELEGRAM_BOT_TOKEN:'synthetic',TELEGRAM_CHAT_ID:'synthetic',TS_PI_IP:'100.79.188.22',TS_OIDC_CLIENT_ID:'synthetic',TS_OIDC_AUDIENCE:'synthetic',REWARDS_SOURCE_REPO:'example/source',RUN_DATE:'2026-10-06',GITHUB_RUN_ID:'1',GITHUB_RUN_ATTEMPT:'1'});
     state.requirePrivateReports=async()=>{};
-    state.api=async(route,options)=>{calls.push(options.method);return {content:{sha:'probe'}};};
+    state.api=async(route,options={})=>{calls.push(options.method || 'GET');return route === '' ? {private:true} : {content:{sha:'probe'}};};
     global.fetch=async(url)=>{calls.push(url);return {ok:true,json:async()=>url.includes('api.github.com')?{private:true}:{ok:true}};};
     await ops.preflight();assert.ok(calls.includes('PUT'));assert.ok(calls.includes('DELETE'));
     assert.ok(!calls.some(c=>c.includes('sendMessage')));assert.ok(calls.some(c=>c.endsWith('/getChat')));
     delete process.env.ACCOUNT_PASSWORD;delete process.env.ACCOUNT_TOTP_SECRET;
-    await assert.rejects(ops.preflight(),/Missing account authentication/);
+    await assert.rejects(ops.preflight(),/ACCOUNT_AUTH_MISSING/);
     process.env.ACCOUNT_PASSWORD='synthetic';
     state.api=async()=>{throw new Error('Write access denied');};
-    await assert.rejects(ops.preflight(),/Write access denied/);
+    await assert.rejects(ops.preflight(),/private state repository read: UNKNOWN_ERROR/);
   } finally {state.api=api;state.requirePrivateReports=requirePrivate;global.fetch=fetch;for(const key of Object.keys(process.env))if(!(key in prev))delete process.env[key];Object.assign(process.env,prev);}
+});
+async function withPreflight(callback) {
+  const previous={...process.env},api=state.api,log=console.log,warn=console.warn,error=console.error;
+  const calls=[],lines=[],waits=[];
+  try {
+    Object.assign(process.env,{ACCOUNT_EMAIL:'synthetic@example.test',ACCOUNT_PASSWORD:'synthetic',
+      REWARDS_PRIVATE_REPO:'example/private',REWARDS_SOURCE_REPO:'example/source',
+      REWARDS_STATE_TOKEN:'sensitive-state-token',PRIVATE_REPO_TOKEN:'sensitive-source-token',
+      TELEGRAM_BOT_TOKEN:'sensitive-bot-token',TELEGRAM_CHAT_ID:'sensitive-chat-id',
+      TS_PI_IP:'100.79.188.22',TS_OIDC_CLIENT_ID:'synthetic',TS_OIDC_AUDIENCE:'synthetic',
+      RUN_DATE:'2026-12-05',GITHUB_RUN_ID:'1',GITHUB_RUN_ATTEMPT:'1'});
+    delete process.env.ACCOUNT_TOTP_SECRET;
+    console.log=console.warn=console.error=(...args)=>lines.push(args.join(' '));
+    const response=(body,status=200)=>({ok:status>=200&&status<300,status,json:async()=>body});
+    const stateApi=async(route,options={})=>{
+      calls.push({route,method:options.method||'GET'});
+      return route === '' ? {private:true} : {content:{sha:'probe'}};
+    };
+    state.api=stateApi;
+    const okFetch=async(url,options)=>{
+      calls.push({url,method:options.method,body:options.body});
+      return response(url.includes('api.github.com')?{private:true}:{ok:true});
+    };
+    await callback({calls,lines,waits,response,stateApi,okFetch,sleep:async ms=>waits.push(ms)});
+    assert.ok(!lines.join('\n').includes('sensitive-'),'public diagnostics must not expose synthetic credentials');
+    assert.ok(!lines.join('\n').includes('api.telegram.org/bot'),'public diagnostics must not expose Telegram URLs');
+  } finally {
+    state.api=api;console.log=log;console.warn=warn;console.error=error;
+    for(const key of Object.keys(process.env))if(!(key in previous))delete process.env[key];
+    Object.assign(process.env,previous);
+  }
+}
+test('Telegram getMe authorization failure names the method and stops without retry or getChat',async()=>{
+  await withPreflight(async({calls,lines,waits,response,okFetch,sleep})=>{
+    const fetchFn=async(url,options)=>{
+      if(url.endsWith('/getMe')){calls.push({url});return response({ok:false,description:'sensitive-bot-token'},401);}
+      return okFetch(url,options);
+    };
+    await assert.rejects(ops.preflight({fetchFn,sleep}),/Telegram getMe: HTTP_401/);
+    assert.equal(calls.filter(c=>c.url?.endsWith('/getMe')).length,1);
+    assert.equal(calls.filter(c=>c.url?.endsWith('/getChat')).length,0);
+    assert.equal(waits.length,0);assert.match(lines.join('\n'),/Telegram getMe: HTTP_401/);
+  });
+});
+test('Telegram getChat rejected request is distinct from valid bot authentication',async()=>{
+  await withPreflight(async({calls,waits,response,okFetch,sleep})=>{
+    const fetchFn=async(url,options)=>{
+      if(url.endsWith('/getChat')){calls.push({url});return response({ok:false,error_code:400,description:'sensitive-chat-id'},200);}
+      return okFetch(url,options);
+    };
+    await assert.rejects(ops.preflight({fetchFn,sleep}),/Telegram getChat: HTTP_400/);
+    assert.equal(calls.filter(c=>c.url?.endsWith('/getMe')).length,1);
+    assert.equal(calls.filter(c=>c.url?.endsWith('/getChat')).length,1);
+    assert.equal(waits.length,0);
+  });
+});
+test('read-only Telegram checks recover transient failures with bounded retries',async()=>{
+  await withPreflight(async({calls,lines,waits,response,okFetch,sleep})=>{
+    let attempts=0;
+    const fetchFn=async(url,options)=>{
+      if(url.endsWith('/getChat')){
+        attempts++;
+        if(attempts===1)throw Object.assign(new Error('sensitive-bot-token in upstream URL'),{name:'TimeoutError'});
+        if(attempts===2)return response({},503);
+      }
+      return okFetch(url,options);
+    };
+    await ops.preflight({fetchFn,sleep});
+    assert.equal(attempts,3);assert.deepEqual(waits,[1500,3000]);
+    assert.match(lines.join('\n'),/Telegram getChat: TIMEOUT/);assert.match(lines.join('\n'),/Telegram getChat: HTTP_503/);
+    assert.ok(!calls.some(c=>c.url?.includes('sendMessage')));
+  });
+});
+test('persistent Telegram timeouts stop after three attempts without exposing upstream errors',async()=>{
+  await withPreflight(async({waits,okFetch,sleep})=>{
+    let attempts=0;
+    const fetchFn=async(url,options)=>{
+      if(url.endsWith('/getMe')){attempts++;throw new TypeError('https://api.telegram.org/botsensitive-bot-token/getMe');}
+      return okFetch(url,options);
+    };
+    await assert.rejects(ops.preflight({fetchFn,sleep}),error=>{
+      assert.match(error.message,/Telegram getMe: NETWORK_ERROR/);
+      assert.ok(!error.message.includes('sensitive-'));return true;
+    });
+    assert.equal(attempts,3);assert.equal(waits.length,2);
+  });
+});
+test('Telegram rate limits respect retry_after and fail when waiting exceeds the bounded check budget',async()=>{
+  for(const retryAfter of [4,60]){
+    await withPreflight(async({waits,response,okFetch,sleep})=>{
+      let attempts=0;
+      const fetchFn=async(url,options)=>{
+        if(url.endsWith('/getMe')&&++attempts===1)return response({ok:false,error_code:429,parameters:{retry_after:retryAfter},description:'sensitive-bot-token'},429);
+        return okFetch(url,options);
+      };
+      if(retryAfter===4){await ops.preflight({fetchFn,sleep});assert.deepEqual(waits,[4000]);assert.equal(attempts,2);}
+      else {await assert.rejects(ops.preflight({fetchFn,sleep}),/Telegram getMe: HTTP_429/);assert.equal(waits.length,0);assert.equal(attempts,1);}
+    });
+  }
+});
+test('private state repository and branch access are diagnosed separately from write permission',async()=>{
+  for(const [failedRoute,expected] of [['','private state repository read'],['/branches/rewards-state','private state branch read'],['PUT','private state write'],['DELETE','private state probe cleanup']]){
+    await withPreflight(async({calls,waits,stateApi,okFetch,sleep})=>{
+      state.api=async(route,options={})=>{
+        if(route===failedRoute||options.method===failedRoute){calls.push({failed:true});throw new Error('State API status 403');}
+        return stateApi(route,options);
+      };
+      await assert.rejects(ops.preflight({fetchFn:okFetch,sleep}),new RegExp(expected+': HTTP_403'));
+      assert.equal(calls.filter(c=>c.failed).length,1);assert.equal(waits.length,0);
+    });
+  }
+});
+test('preflight never retries an uncertain state write and rejects public state repositories',async()=>{
+  await withPreflight(async({calls,waits,stateApi,okFetch,sleep})=>{
+    state.api=async(route,options={})=>{
+      if(options.method==='PUT'){calls.push({failed:true});throw Object.assign(new Error('sensitive-state-token'),{name:'TimeoutError'});}
+      return stateApi(route,options);
+    };
+    await assert.rejects(ops.preflight({fetchFn:okFetch,sleep}),/private state write: TIMEOUT/);
+    assert.equal(calls.filter(c=>c.failed).length,1);assert.equal(waits.length,0);
+    state.api=async()=>({private:false});
+    await assert.rejects(ops.preflight({fetchFn:okFetch,sleep}),/STATE_NOT_PRIVATE/);
+  });
 });

@@ -318,6 +318,20 @@ async function saveSetupLog() {
   console.log('Private setup log saved.');
 }
 
+function failureLabel(error) {
+  // Only fixed codes may reach the public workflow log.
+  if (error?.message === 'Private setup log was not available') return 'SETUP_LOG_UNAVAILABLE';
+  if (error?.message === 'Attempt ownership mismatch') return 'ATTEMPT_OWNERSHIP_MISMATCH';
+  if (error?.message === 'Invalid state context') return 'INVALID_STATE_CONTEXT';
+  if (error?.message === 'Missing or invalid REWARDS_PRIVATE_REPO') return 'STATE_REPOSITORY_INVALID';
+  if (['State repository must be private', 'Reports repository must be private'].includes(error?.message)) return 'STATE_NOT_PRIVATE';
+  const http = /^State API status ([45]\d\d)$/.exec(error?.message || '');
+  if (http) return 'HTTP_' + http[1];
+  if (['TimeoutError', 'AbortError'].includes(error?.name)) return 'TIMEOUT';
+  if (error instanceof TypeError) return 'NETWORK_OR_RESPONSE_ERROR';
+  return 'STATE_OPERATION_FAILED';
+}
+
 function reportContext(env = process.env) {
   if (!env.REWARDS_STATE_TOKEN) throw new Error('Private reporting requires state credentials');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(env.RUN_DATE || '') ||
@@ -383,7 +397,7 @@ async function readPrivateReports(jobs) {
 }
 
 module.exports = {DAILY_POINTS_TARGET, needsPointsReview, dailyPointsReview, dailySearchReview, dailyTaskReview, retryable, eligible, stateResult, claim, finish, saveSetupLog, savePrivateReport, readPrivateReports,
-  api, requirePrivateReports, reportContext, safeReport};
+  api, requirePrivateReports, reportContext, safeReport, failureLabel};
 if (require.main === module) {
   const task = process.argv[2] === 'claim' ? claim :
     process.argv[2] === 'finish' ? finish :
@@ -397,8 +411,10 @@ if (require.main === module) {
       console.log('Private diagnostic/setup log saved.');
     } : null;
   if (!task) process.exitCode = 1;
-  else task().catch(() => {
-    console.error('State operation failed; bot will not be retried blindly. Check REWARDS_STATE_TOKEN (Contents: read/write on private repo) and rewards-state branch.');
+  else task().catch(error => {
+    const label = failureLabel(error);
+    console.error('State operation failed: ' + label + '; sensitive details suppressed.');
+    if (label === 'SETUP_LOG_UNAVAILABLE') console.error('No build log was created; inspect the preceding setup steps.');
     process.exitCode = 1;
   });
 }
