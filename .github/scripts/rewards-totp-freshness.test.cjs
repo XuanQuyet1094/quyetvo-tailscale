@@ -1,4 +1,5 @@
 'use strict';
+
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {patch,helper}=require('./rewards-totp-freshness.cjs');
@@ -29,4 +30,30 @@ test('patch is idempotent and fails closed on an unknown implementation',()=>{
  assert.equal((once.match(/await waitForFreshTotp/g)||[]).length,1);
  fs.writeFileSync(p,'changed implementation');assert.throws(()=>patch(root),/Unsupported/);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('invalid TOTP setup keys fail before any boundary wait, at every clock phase',async(t)=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'totp-order-'));
+ try{
+ const dir=path.join(root,'src/browser/auth/methods');fs.mkdirSync(dir,{recursive:true});
+ const file=path.join(dir,'Totp2FALogin.ts');
+ fs.writeFileSync(file,'                const code = this.generateTotpCode(totpSecret)\n');
+ patch(root);
+ const body=fs.readFileSync(file,'utf8').split('\n').filter(line=>!line.startsWith('import ')).join('\n');
+ const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
+ const run=new AsyncFunction('totpSecret','waitForFreshTotp',body+'\nreturn code;');
+ const helperFile=path.join(dir,'TotpFreshness.ts'),{waitForFreshTotp}=require(helperFile);
+ for(const now of [0,25001,29999]){
+ t.mock.method(Date,'now',()=>now);
+ await assert.rejects(run.call({generateTotpCode(){assert.fail('invalid key reached generator');}},'123456',waitForFreshTotp),/Base32 setup key/);
+ t.mock.restoreAll();
+ }
+ let clock=29999,waits=[];
+ t.mock.method(Date,'now',()=>clock);
+ const code=await run.call({bot:{utils:{wait:async ms=>{waits.push(ms);clock+=ms;}}},generateTotpCode(){assert.ok(clock%30000<25000);return 'test-code';}},'JBSWY3DPEHPK3PXP',waitForFreshTotp);
+ assert.equal(code,'test-code');assert.deepEqual(waits,[101]);
+ const legacy="import { waitForFreshTotp } from './TotpFreshness'\n                await waitForFreshTotp(ms => this.bot.utils.wait(ms))\n                const code = this.generateTotpCode(totpSecret)\n";
+ fs.writeFileSync(file,legacy);patch(root);const migrated=fs.readFileSync(file,'utf8');patch(root);assert.equal(fs.readFileSync(file,'utf8'),migrated);
+ assert.equal((migrated.match(/await waitForFreshTotp/g)||[]).length,1);
+ }finally{t.mock.restoreAll();fs.rmSync(root,{recursive:true,force:true});}
 });

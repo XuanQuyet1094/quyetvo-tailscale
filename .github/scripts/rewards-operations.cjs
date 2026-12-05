@@ -209,7 +209,10 @@ async function quietBuild(env = process.env, commands) {
   const redact = require('./rewards-runner.cjs').redactLog;
   const packagePath=path.join(env.BOT_DIR,'package.json');
   const v5 = fs.existsSync(packagePath) && /^5\./.test(JSON.parse(fs.readFileSync(packagePath,'utf8')).version);
-  if (v5 && !commands) require('./rewards-totp-freshness.cjs').patch(env.BOT_DIR);
+  if (v5 && !commands) {
+    require('./rewards-totp-freshness.cjs').patch(env.BOT_DIR);
+    require('./rewards-bootstrap-retry.cjs').patch(env.BOT_DIR);
+  }
   let bytes = 0;
   for (const [label, command, args] of commands || [
     ['Dependencies','npm',['ci','--include=dev']],
@@ -239,3 +242,4 @@ if (require.main === module) {
   if (!operation) process.exitCode=1;
   else operation().catch(()=>{console.error('Automation operation failed; sensitive details suppressed.');process.exitCode=1;});
 }
+
