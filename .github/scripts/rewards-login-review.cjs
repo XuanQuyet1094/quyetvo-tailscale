@@ -56,11 +56,50 @@ function confirmedDashboard503(entry, text, date, slot) {
     return [...latest.values()].includes('503');
   });
 }
+// Only for the next daily slot; the persisted attempts remain immutable.
+async function reviewWait(state, ctx, mode, readLog) {
+  const e = state[mode], d = e?.diagnostic;
+  const valid = x => /^\d+$/.test(x?.runId || '') && /^\d+$/.test(x?.runAttempt || '');
+  if (state.schema !== 1 || state.date !== ctx.date || state.accountId !== ctx.slot ||
+      state[ctx.mode] || !valid(e) || e.status !== 'failed' || e.errorCode !== 'AUTH_REQUIRED' ||
+      d?.stage !== 'LOGIN' || d.loginState !== '2FA_TOTP' ||
+      !Array.isArray(d.errors) || d.errors.length !== 1 || d.errors[0] !== 'TOTP_NOT_ADVANCED') return false;
+  const log = await readLog(e);
+  const conflict = /TOTP_(?:PROVIDER_REJECTED|REJECTED|UNCONFIRMED_ALERT|SECRET_INVALID|UNKNOWN_ERROR|SUBMIT_FAILED|SUBMIT_TIMEOUT)|ACCOUNT_LOCKED|BOT_WARNING|serviceAbuse|Fraud_UserWarning|invalid password|Microsoft login error|RECOVERY_EMAIL_REQUIRED/i;
+  if (!log || conflict.test(log)) return false;
+  const events = readEvents(e, log, ctx.date, ctx.slot);
+  const reason = 'TOTP challenge did not advance after submitting the code';
+  const end = events.findLastIndex(x => x.data?.kind === 'account');
+  const errors = events.slice(0,end).filter(x => x.title === 'LOGIN-TOTP' && x.level === 'error');
+  if (end < 0 || events[end].data.status !== 'failed' || !events[end].data.reason?.includes(reason) ||
+      errors.length !== 1 || !errors[0].message?.includes(reason) ||
+      events.some(x => x.level === 'error' && !x.message?.includes(reason))) return false;
+  const label = /TOTP_(?:WAIT_TIMEOUT|BROWSER_ERROR)\b/;
+  if (label.test(errors[0].message) && label.test(events[end].data.reason)) return true;
+  // The old generic message alone cannot distinguish a refusal from a timeout.
+  const proof = state.test;
+  if (!valid(proof) || proof.runId === e.runId || proof.status !== 'completed' || proof.errorCode ||
+      proof.diagnostic?.loginState !== 'LOGGED_IN' || proof.diagnostic.errors?.length ||
+      !(Date.parse(proof.startedAt) > Date.parse(e.finishedAt))) return false;
+  const later = await readLog(proof);
+  if (!later || conflict.test(later)) return false;
+  const verified = readEvents(proof, later, ctx.date, ctx.slot);
+  const last = verified.findLastIndex(x => x.data?.kind === 'account');
+  return last > 0 && verified[last].data.status === 'completed' &&
+    verified.slice(0,last).some(x => x.title === 'LOGIN' && x.message === 'Successfully logged in' &&
+      Date.parse(x.ts) >= Date.parse(proof.startedAt) && Date.parse(x.ts) <= Date.parse(verified[last].ts));
+}
 async function selectionView(state, ctx, readLog) {
   if (!['retry','reconcile'].includes(ctx.mode)) return state;
   let view = state;
   for (const mode of ['morning','retry','reconcile']) {
     const entry = state[mode];
+    if ((mode === 'morning' || (mode === 'retry' && ctx.mode === 'reconcile')) &&
+        await reviewWait(state, ctx, mode, readLog)) {
+      view = {...view, [mode]: {...entry, errorCode:'LOGIN_TRANSIENT_ERROR', retryable:true,
+        diagnostic:{...entry.diagnostic, errors:['LOGIN_TRANSIENT_ERROR']}}};
+      continue;
+    }
     if (entry?.status !== 'failed' || !['AUTH_REQUIRED','DASHBOARD_UNAVAILABLE'].includes(entry.errorCode) ||
         (!entry.diagnostic?.errors?.includes('TIMEOUT') && entry.diagnostic?.loginState !== 'LOGGED_IN') ||
         !/^\d+$/.test(entry.runId || '') || !/^\d+$/.test(entry.runAttempt || '')) continue;
