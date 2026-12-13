@@ -37,6 +37,97 @@ function diagnose(source) {
  replaceOnce("throw new Error('TOTP verification was rejected')","throw new Error('TOTP verification did not advance; see private diagnostic')");
  return source;
 }
+
+// Instrument only the pinned, temporary build. No DOM contents, URL or network payloads.
+function traceVerification(source) {
+ if(!source.includes('private async confirmAdvance(') || source.includes('private async observeVerification(')) return source;
+ function edit(before,after,count=1){
+   if(source.split(before).length!==count+1) throw new Error('Unsupported verification trace source');
+   source=source.split(before).join(after);
+ }
+ edit('private async submitCode(page: Page)',`private async observeVerification(page: Page): Promise<boolean> {
+        const started = Date.now()
+        const enabled = process.env.REWARDS_CONTROL_EVENTS === '1' && !!process.env.REWARDS_REPORT_DIR
+        let field = 'unknown'
+        let sampled = 0
+        let active = enabled
+        let busy = false
+        const mark = (event: string) => {
+            if (!active) return
+            try {
+                const at = Date.now()
+                process.stdout.write('VERIFY_TIMELINE ' + JSON.stringify({
+                    event, at, elapsedMs: at - started, field, sampleAgeMs: sampled ? at - sampled : null
+                }) + '\\n')
+            } catch { /* telemetry never determines login outcome */ }
+        }
+        const sample = async () => {
+            if (!active || busy) return
+            busy = true
+            let next = 'unknown'
+            try {
+                next = await page.evaluate(selector => {
+                    const fields = Array.from(document.querySelectorAll(selector))
+                    if (!fields.length) return 'absent'
+                    return fields.some(el => el.getClientRects().length > 0 &&
+                        getComputedStyle(el).visibility !== 'hidden') ? 'visible' : 'hidden'
+                }, TOTP_INPUT_SELECTOR)
+            } catch { /* navigation can destroy the context */ }
+            busy = false
+            if (!active) return
+            sampled = Date.now()
+            if (next !== field) {
+                field = next
+                mark('field_change')
+            }
+        }
+        const onNav = (frame: ReturnType<Page['mainFrame']>) => {
+            if (frame !== page.mainFrame()) return
+            field = 'unknown'
+            sampled = 0
+            mark('main_navigation')
+        }
+        let timer: ReturnType<typeof setInterval> | undefined
+        try {
+            if (enabled) {
+                try {
+                    page.on('framenavigated', onNav)
+                    timer = setInterval(() => { void sample() }, 500)
+                    void sample()
+                } catch { /* optional observation */ }
+            }
+            await this.submitCode(page, mark)
+            mark('wait_start')
+            return await this.confirmAdvance(page, mark)
+        } catch (error) {
+            const tag = error instanceof Error ? error.message.split(':')[0] : ''
+            switch (tag) {
+                case 'TOTP_SUBMIT_TIMEOUT': mark('submit_timeout'); break
+                case 'TOTP_WAIT_TIMEOUT': mark('wait_timeout'); break
+                case 'TOTP_BROWSER_ERROR': mark('browser_error'); break
+                default: mark('unknown_error')
+            }
+            throw error
+        } finally {
+            active = false
+            if (timer) clearInterval(timer)
+            if (enabled) {
+                try { page.off('framenavigated', onNav) } catch { /* page closed */ }
+            }
+        }
+    }
+
+    private async submitCode(page: Page, mark: (event: string) => void)`);
+ edit('await button.click({ timeout: 5000 })',`mark('click_start')
+            await button.click({ timeout: 5000 })
+            mark('click_done')`);
+ edit('private async confirmAdvance(page: Page)', 'private async confirmAdvance(page: Page, mark: (event: string) => void)');
+ edit("advanced = result === 'advanced'",`advanced = result === 'advanced'
+                mark(advanced ? 'next_step' : result === 'rejected' ? 'provider_error' : 'unconfirmed_alert')`);
+ edit('await this.submitCode(page)', 'const advanced = await this.observeVerification(page)',2);
+ edit('if (!(await this.confirmAdvance(page)))', 'if (!advanced)',2);
+ return source;
+}
 function patch(root){
  const file=path.join(root,'src/browser/auth/methods/Totp2FALogin.ts');
  const target="                const code = this.generateTotpCode(totpSecret)";
@@ -55,7 +146,7 @@ function patch(root){
    source="import { waitForFreshTotp } from './TotpFreshness'\n"+source.replace(target,injected);
  }
  fs.writeFileSync(path.join(root,'src/browser/auth/methods/TotpFreshness.ts'),helper);
- fs.writeFileSync(file,diagnose(source));
+ fs.writeFileSync(file,traceVerification(diagnose(source)));
 }
 module.exports={patch,helper};
 
