@@ -139,6 +139,15 @@ async function put(ctx, state, sha) {
     content: Buffer.from(JSON.stringify(state, null, 2) + '\n').toString('base64')})});
 }
 function output(key, value) { fs.appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`); }
+function eligibleTest(state, slot, log = '') {
+  if (slot !== 1 || Object.values(state).some(e => e && typeof e === 'object' && e.status === 'running')) return false;
+  const previous = state.test;
+  if (!previous) return true;
+  if (previous.status !== 'failed' || (previous.history || []).length >= 2) return false;
+  return previous.errorCode === 'AUTH_REQUIRED' &&
+    /TOTP_WAIT_TIMEOUT/.test(log) &&
+    !/TOTP_PROVIDER_REJECTED|TOTP_UNCONFIRMED_ALERT|ACCOUNT_LOCKED|BOT_WARNING/.test(log);
+}
 async function claim() {
   const ctx = context();
   if (ctx.date !== today()) { output('run', 'false'); console.log('Skipped: run date is no longer today in Vietnam.'); return; }
@@ -174,6 +183,11 @@ async function claim() {
       [entry.errorCode, ...(entry.diagnostic?.errors || [])].some(label => blocked.has(label)))))) {
     output('run', 'false'); console.log('Skipped: an attempt is active, blocked, or already reserved.'); return;
   }
+  let testLog = '';
+  if (ctx.mode === 'test' && state.test && /^\d+$/.test(state.test.runId || '') && /^\d+$/.test(state.test.runAttempt || '')) {
+    const saved = await api('/contents/logs/' + ctx.date + '/account-' + ctx.slot + '-run-' + state.test.runId + '-attempt-' + state.test.runAttempt + '.log?ref=' + BRANCH, {}, true);
+    testLog = saved ? Buffer.from(saved.content, 'base64').toString('utf8') : '';
+  }
   const probe = state['app-auth-probe'];
   const appReadObserved = probe?.authVerified === true || (probe?.history || []).some(entry => entry.authVerified === true);
   if ((ctx.mode === 'app-auth-probe' && (ctx.slot !== 1 || (state['app-auth-probe'] &&
@@ -181,7 +195,7 @@ async function claim() {
          (state['app-auth-probe'].history || []).length >= 5)))) ||
       (ctx.mode === 'retry' && !eligible(selection, ctx.date, ctx.slot)) ||
       (ctx.mode === 'morning' && state.morning) ||
-      (ctx.mode === 'test' && (ctx.slot !== 1 || state.test)) ||
+      (ctx.mode === 'test' && !eligibleTest(state, ctx.slot, testLog)) ||
       (ctx.mode === 'app-read-test' && (![1,3].includes(ctx.slot) || (state['app-read-test'] &&
         (state['app-read-test'].status === 'running' || state['app-read-test'].errorCode !== 'HTTP_401' ||
          (state['app-read-test'].history || []).length >= 4)))) ||
@@ -242,7 +256,7 @@ async function claim() {
       progress:searchLedger.progress(state.searchReview)}),{mode:0o600});
   }
   // Claim BEFORE the bot starts. Cancellation or re-running a job cannot reset the retry budget.
-  const history = ['app-test', 'app-auth-probe', 'app-read-test'].includes(ctx.mode) && state[ctx.mode]
+  const history = ['test', 'app-test', 'app-auth-probe', 'app-read-test'].includes(ctx.mode) && state[ctx.mode]
     ? [...(state[ctx.mode].history || []), {...state[ctx.mode], history: undefined}] : [];
   state[ctx.mode] = {...(history.length ? {history} : {}), ...(readingPointsBudget ? {readingPointsBudget} : {}), status: 'running', retryable: false, errorCode: null,
     runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT,
@@ -396,7 +410,7 @@ async function readPrivateReports(jobs) {
   return result;
 }
 
-module.exports = {DAILY_POINTS_TARGET, needsPointsReview, dailyPointsReview, dailySearchReview, dailyTaskReview, retryable, eligible, stateResult, claim, finish, saveSetupLog, savePrivateReport, readPrivateReports,
+module.exports = {eligibleTest, DAILY_POINTS_TARGET, needsPointsReview, dailyPointsReview, dailySearchReview, dailyTaskReview, retryable, eligible, stateResult, claim, finish, saveSetupLog, savePrivateReport, readPrivateReports,
   api, requirePrivateReports, reportContext, safeReport, failureLabel};
 if (require.main === module) {
   const task = process.argv[2] === 'claim' ? claim :
