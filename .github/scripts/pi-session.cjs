@@ -26,13 +26,27 @@ function command(args, timeout = 15000) {
 }
 const READINESS_ATTEMPTS = 3;
 const READINESS_DELAY_MS = 5000;
-function probeError(stage) {
-  const error = new Error('Pi network check failed at ' + stage + '; connection details withheld.');
+function probeError(stage, kind) {
+  const error = new Error('Pi network check failed at ' + stage + (kind ? ' [' + kind + ']' : '') + '; connection details withheld.');
   error.probeStage = stage;
   return error;
 }
+// Never forward the child process error, stderr, command, or response body.
+function curlFailure(error) {
+  if (error?.code === 'ETIMEDOUT') return 'PROCESS_TIMEOUT';
+  switch (error?.status) {
+    case 6: return 'DNS_ERROR';
+    case 7: return 'CONNECT_ERROR';
+    case 22: return 'HTTP_ERROR';
+    case 28: return 'NETWORK_TIMEOUT';
+    case 35: case 60: return 'TLS_ERROR';
+    default: return 'UNKNOWN_NETWORK_ERROR';
+  }
+}
 function runProbe(run, stage, args, timeout) {
-  try { return run(args, timeout); } catch { throw probeError(stage); }
+  try { return run(args, timeout); } catch (error) {
+    throw probeError(stage, args[0] === 'curl' ? curlFailure(error) : undefined);
+  }
 }
 function jsonProbe(run, stage, args) {
   try { return JSON.parse(runProbe(run, stage, args)); } catch { throw probeError(stage); }

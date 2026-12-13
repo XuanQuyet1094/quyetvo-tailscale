@@ -34,7 +34,9 @@ function safeDiagnostic(value) {
   const loginState = diagnosticLoginStates.has(value?.loginState) ? value.loginState : null;
   const errors = [...new Set((Array.isArray(value?.errors) ? value.errors : [])
     .filter(label => diagnosticErrors.has(label)))];
-  return stage || loginState || errors.length ? {stage, loginState, errors} : null;
+  const verification = require('./rewards-diagnostics.cjs').safeVerification(value?.verification);
+  return stage || loginState || errors.length || verification
+    ? {stage, loginState, errors, ...(verification ? {verification} : {})} : null;
 }
 function retryable(r) {
   if (!r || r.status !== 'failed') return false;
@@ -432,4 +434,3 @@ if (require.main === module) {
     process.exitCode = 1;
   });
 }
-

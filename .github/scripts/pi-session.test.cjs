@@ -33,7 +33,7 @@ function fixture(overrides = {}) {
       return traces === 1 ? 'ip=192.0.2.10\nloc=US\n' : (overrides.trace || 'ip=198.51.100.8\nloc=VN\n');
     }
     if (args[0] === 'curl') {
-      if (args.includes(overrides.failUrl)) throw new Error('network credentials private-test-token ' + target);
+      if (args.includes(overrides.failUrl)) throw Object.assign(new Error('network credentials private-test-token ' + target), overrides.failure);
       return '';
     }
     throw new Error('Unexpected mock command');
@@ -133,4 +133,16 @@ test('invalid target is rejected before any command or network request', async (
   f.options.env.TS_PI_IP = '192.168.1.7';
   await assert.rejects(enter(f.options), /pi-address-configuration/);
   assert.equal(f.calls.length, 0);
+});
+
+test('HTTPS failures expose a fixed category only and stop processing', async () => {
+  for (const [status, expected] of [[6,'DNS_ERROR'],[7,'CONNECT_ERROR'],[22,'HTTP_ERROR'],
+    [28,'NETWORK_TIMEOUT'],[35,'TLS_ERROR'],[60,'TLS_ERROR'],[99,'UNKNOWN_NETWORK_ERROR']]) {
+    const f = fixture({failUrl:'https://www.bing.com/', failure:{status}});
+    await assert.rejects(enter(f.options), e => {
+      assert.equal(e.message, 'Pi network check failed at bing-https [' + expected + ']; connection details withheld.');
+      return true;
+    });
+    assert.ok(f.calls.some(isRestore));
+  }
 });

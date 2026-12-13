@@ -1,7 +1,33 @@
 'use strict';
+// Observations only: never use these fields for authorization or retry decisions.
+const outcomes = new Map([
+  ['wait_timeout', 'TOTP_WAIT_TIMEOUT'], ['browser_error', 'BROWSER_ERROR'],
+  ['submit_timeout', 'TOTP_SUBMIT_TIMEOUT'], ['unconfirmed_alert', 'UNCONFIRMED_ALERT'],
+  ['provider_error', 'PROVIDER_ERROR_PANEL'], ['next_step', 'NEXT_STEP'],
+  ['unknown_error', 'UNKNOWN_ERROR']
+]);
 module.exports = function createDiagnostics(diagnostic, saveDiagnostic = () => {}) {
+let trace;
 function diagnose(line) {
   const clean = line.replace(/\x1b\[[0-9;]*m/g, '');
+  if (clean.startsWith('VERIFY_TIMELINE ')) {
+    let v;
+    try { v = JSON.parse(clean.slice('VERIFY_TIMELINE '.length)); } catch { return; }
+    if (!Number.isSafeInteger(v?.elapsedMs) || v.elapsedMs < 0) return;
+    if (v.event === 'click_start') trace = {clickStartMs: v.elapsedMs};
+    if (!trace || v.elapsedMs < trace.clickStartMs) return;
+    if (v.event === 'click_done') trace.clickDoneMs = v.elapsedMs;
+    if (v.event === 'main_navigation') trace.firstNavigationMs ??= v.elapsedMs;
+    if (!outcomes.has(v.event)) return;
+    const fresh = Number.isSafeInteger(v.sampleAgeMs) && v.sampleAgeMs >= 0 && v.sampleAgeMs <= 1500;
+    const field = fresh && ['visible','hidden','absent'].includes(v.field) ? v.field : 'unknown';
+    diagnostic.verification = {...trace, endMs: v.elapsedMs, field, outcome: outcomes.get(v.event)};
+    if (fresh && v.screen === 'unrecognized' && ['hidden','absent'].includes(field) && v.event === 'wait_timeout')
+      diagnostic.verification.screen = 'UNKNOWN_AUTH_PAGE';
+    trace = undefined;
+    saveDiagnostic();
+    return;
+  }
   if (clean.startsWith('DAILY_SET_VERIFICATION ')) {
     try {
       const v = JSON.parse(clean.slice('DAILY_SET_VERIFICATION '.length));
@@ -155,4 +181,15 @@ function diagnose(line) {
 }
 
 return diagnose;
+};
+
+module.exports.safeVerification = function (v) {
+  if (!v || ![...outcomes.values()].includes(v.outcome)) return null;
+  const safe = {outcome: v.outcome};
+  for (const k of ['clickStartMs','clickDoneMs','firstNavigationMs','endMs']) {
+    if (Number.isSafeInteger(v[k]) && v[k] >= 0 && v[k] <= 120000) safe[k] = v[k];
+  }
+  if (['visible','hidden','absent','unknown'].includes(v.field)) safe.field = v.field;
+  if (v.screen === 'UNKNOWN_AUTH_PAGE') safe.screen = v.screen;
+  return safe;
 };
