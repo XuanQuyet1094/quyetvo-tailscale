@@ -423,7 +423,7 @@ jobs:
           args: --accept-dns=false
           use-cache: 'false'
           retry: '2'
-          timeout: '1m'
+          timeout: '2m'
           log-mode: quiet
       - name: Select and verify Pi exit node
         if: steps.window.outputs.run == 'true'
