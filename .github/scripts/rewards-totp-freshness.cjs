@@ -45,10 +45,13 @@ function traceVerification(source) {
    if(source.split(before).length!==count+1) throw new Error('Unsupported verification trace source');
    source=source.split(before).join(after);
  }
+ edit('{ timeout: 10000, polling: 100 }','{ timeout: 30000, polling: 100 }');
  edit('private async submitCode(page: Page)',`private async observeVerification(page: Page): Promise<boolean> {
         const started = Date.now()
         const enabled = process.env.REWARDS_CONTROL_EVENTS === '1' && !!process.env.REWARDS_REPORT_DIR
         let field = 'unknown'
+        let screen = 'unknown'
+        let navigation = 0
         let sampled = 0
         let active = enabled
         let busy = false
@@ -57,32 +60,53 @@ function traceVerification(source) {
             try {
                 const at = Date.now()
                 process.stdout.write('VERIFY_TIMELINE ' + JSON.stringify({
-                    event, at, elapsedMs: at - started, field, sampleAgeMs: sampled ? at - sampled : null
+                    event, at, elapsedMs: at - started, field, screen, sampleAgeMs: sampled ? at - sampled : null
                 }) + '\\n')
             } catch { /* telemetry never determines login outcome */ }
         }
         const sample = async () => {
             if (!active || busy) return
             busy = true
-            let next = 'unknown'
+            const generation = navigation
+            let next = { field: 'unknown', screen: 'unknown' }
             try {
                 next = await page.evaluate(selector => {
                     const fields = Array.from(document.querySelectorAll(selector))
-                    if (!fields.length) return 'absent'
-                    return fields.some(el => el.getClientRects().length > 0 &&
-                        getComputedStyle(el).visibility !== 'hidden') ? 'visible' : 'hidden'
+                    const visible = (el: Element) => el.getClientRects().length > 0 &&
+                        getComputedStyle(el).visibility !== 'hidden'
+                    const has = (css: string) => Array.from(document.querySelectorAll(css)).some(visible)
+                    const state = !fields.length ? 'absent' : fields.some(visible) ? 'visible' : 'hidden'
+                    // Observation only: never use these labels to authorize login.
+                    const classify = () => {
+                        if (has('#idDiv_SAOTCC_Error, #idDiv_SAOTCC_ErrorMsg')) return 'error_panel'
+                        if (state === 'visible') return 'code_input'
+                        if (has('[data-testid="kmsiVideo"], #KmsiCheckboxField')) return 'stay_signed_in'
+                        if (has('[data-testid="biometricVideo"], [data-testid="deviceShieldCheckmarkVideo"]')) return 'device_prompt'
+                        if (has('[data-testid="registrationImg"], [data-testid="proof-confirmation"], #proof-confirmation-email-input, #idDiv_SAOTCS_Proofs')) return 'security_prompt'
+                        if (has('[data-testid="passwordEntry"], #usernameEntry, [data-testid="tile"]')) return 'sign_in'
+                        if (has('[role="alert"]')) return 'alert_panel'
+                        if (has('[role="progressbar"], [aria-busy="true"]') || document.readyState === 'loading') return 'loading'
+                        if (location.hostname === 'account.microsoft.com') return 'account_page'
+                        if (location.hostname === 'bing.com' || location.hostname.endsWith('.bing.com')) return 'bing_page'
+                        return 'unrecognized'
+                    }
+                    return { field: state, screen: classify() }
                 }, TOTP_INPUT_SELECTOR)
             } catch { /* navigation can destroy the context */ }
             busy = false
-            if (!active) return
+            if (!active || generation !== navigation) return
             sampled = Date.now()
-            if (next !== field) {
-                field = next
-                mark('field_change')
+            if (next.field !== field || next.screen !== screen) {
+                const changed = next.field !== field
+                field = next.field
+                screen = next.screen
+                mark(changed ? 'field_change' : 'screen_change')
             }
         }
         const onNav = (frame: ReturnType<Page['mainFrame']>) => {
             if (frame !== page.mainFrame()) return
+            navigation++
+            screen = 'unknown'
             field = 'unknown'
             sampled = 0
             mark('main_navigation')
