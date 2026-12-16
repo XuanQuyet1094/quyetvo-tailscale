@@ -7,7 +7,7 @@ function fixture(overrides = {}) {
   const target = '100.64.0.7';
   const peer = {ID: 'test-pi', Online: true, ExitNodeOption: true, TailscaleIPs: [target], ...overrides.peer};
   const calls = [], warnings = [], sleeps = [], results = [];
-  let selected = false, pings = 0, routes = 0, traces = 0;
+  let selected = false, pings = 0, routes = 0;
   const run = args => {
     calls.push(args);
     if (args[0] === 'tailscale' && args[1] === 'status') {
@@ -29,8 +29,7 @@ function fixture(overrides = {}) {
       return JSON.stringify([{dev: routes <= (overrides.routeFailures || 0) ? 'eth0' : 'tailscale0'}]);
     }
     if (args[0] === 'curl' && args.includes('https://www.cloudflare.com/cdn-cgi/trace')) {
-      traces++;
-      return traces === 1 ? 'ip=192.0.2.10\nloc=US\n' : (overrides.trace || 'ip=198.51.100.8\nloc=VN\n');
+      return !selected ? 'ip=192.0.2.10\nloc=US\n' : (overrides.trace || 'ip=198.51.100.8\nloc=VN\n');
     }
     if (args[0] === 'curl') {
       if (args.includes(overrides.failUrl)) throw Object.assign(new Error('network credentials private-test-token ' + target), overrides.failure);
@@ -143,6 +142,75 @@ test('HTTPS failures expose a fixed category only and stop processing', async ()
       assert.equal(e.message, 'Pi network check failed at bing-https [' + expected + ']; connection details withheld.');
       return true;
     });
-    assert.ok(f.calls.some(isRestore));
+    assert.deepEqual(f.sleeps, status === 28 ? [15000] : []);
+    assert.equal(f.calls.filter(isRestore).length, status === 28 ? 2 : 1);
   }
+});
+
+test('a single transport timeout restores routing, then verifies the Pi again before use', async () => {
+  const f = fixture();
+  const run = f.options.run;
+  let timeouts = 0;
+  await enter({...f.options, run(args, ms) {
+    const result = run(args, ms);
+    if (args.includes('https://rewards.bing.com/') && ++timeouts === 1)
+      throw Object.assign(new Error('private-test-token'), {status: 28});
+    return result;
+  }});
+  assert.deepEqual(f.sleeps, [15000]);
+  assert.equal(f.calls.filter(isRestore).length, 1);
+  assert.equal(f.calls.filter(a => a.includes('https://www.cloudflare.com/cdn-cgi/trace')).length, 4);
+  assert.equal(f.calls.filter(a => a[0] === 'ip').length, 2);
+  assert.equal(f.calls.filter(a => a.includes('https://www.bing.com/')).length, 1);
+  assert.doesNotMatch(f.warnings.join(' '), /private-test-token|100\.64\.0\.7/);
+});
+
+test('two timed out status commands leave the daily attempt unclaimed and log only a fixed code', async () => {
+  const f = fixture();
+  let attempts = 0;
+  await assert.rejects(enter({...f.options, run(args) {
+    if (args[0] !== 'tailscale') return f.options.run(args);
+    attempts++;
+    throw Object.assign(new Error('private-test-token'), {code:'ETIMEDOUT'});
+  }}), e => {
+    assert.equal(e.code, 'NETWORK_TIMEOUT');
+    assert.match(e.message, /NETWORK_TIMEOUT/);
+    assert.doesNotMatch(e.message, /private-test-token/);
+    return true;
+  });
+  assert.equal(attempts, 2);
+  assert.deepEqual(f.sleeps, [15000]);
+  assert.equal(f.calls.some(isRewards), false);
+  const file = require('node:path').join(__dirname, '../workflows/network-diagnostics.yml');
+  const worker = require('node:fs').readFileSync(file,'utf8').split('\n  rewards:\n')[1];
+  assert.match(worker, /Select and verify Pi exit node\s+timeout-minutes: 7/);
+  assert.match(worker, /pi-session\.cjs enter\s+- name: Reserve private daily attempt[\s\S]*rewards-state\.cjs claim/);
+  const {eligible} = require('./rewards-state.cjs');
+  const day = {schema:1, accountId:2, date:'2026-12-16'};
+  assert.equal(eligible(day, day.date, 2), true);
+  assert.equal(eligible({...day, retry:{status:'running'}}, day.date, 2), false);
+});
+
+test('no second baseline when restoring the route fails', async () => {
+  const f = fixture({failUrl:'https://www.bing.com/', failure:{status:28}});
+  await assert.rejects(enter({...f.options, run(args) {
+    if (isRestore(args)) throw Object.assign(new Error('secret'), {code:'ETIMEDOUT'});
+    return f.options.run(args);
+  }}), /runner-route-restore/);
+  assert.deepEqual(f.sleeps, []);
+});
+
+test('120 second connection budget resets once and still allows route cleanup', async () => {
+  const f = fixture();
+  let now = 0, attempts = 0;
+  await assert.rejects(enter({...f.options, now:()=>now, run(args, ms) {
+    const result = f.options.run(args);
+    if (args[0] === 'ip') { now += 120000; attempts++; }
+    if (isRestore(args)) assert.equal(ms, 15000);
+    return result;
+  }}), {code:'NETWORK_TIMEOUT'});
+  assert.equal(attempts, 2);
+  assert.equal(f.calls.filter(isRestore).length, 2);
+  assert.equal(f.calls.some(isRewards), false);
+  assert.deepEqual(f.sleeps,[15000]);
 });

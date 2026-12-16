@@ -29,6 +29,7 @@ const READINESS_DELAY_MS = 5000;
 function probeError(stage, kind) {
   const error = new Error('Pi network check failed at ' + stage + (kind ? ' [' + kind + ']' : '') + '; connection details withheld.');
   error.probeStage = stage;
+  if (kind === 'NETWORK_TIMEOUT' || kind === 'PROCESS_TIMEOUT') error.code = 'NETWORK_TIMEOUT';
   return error;
 }
 // Never forward the child process error, stderr, command, or response body.
@@ -45,11 +46,14 @@ function curlFailure(error) {
 }
 function runProbe(run, stage, args, timeout) {
   try { return run(args, timeout); } catch (error) {
-    throw probeError(stage, args[0] === 'curl' ? curlFailure(error) : undefined);
+    const kind = args[0] === 'curl' ? curlFailure(error) :
+      error?.code === 'ETIMEDOUT' ? 'PROCESS_TIMEOUT' : undefined;
+    throw probeError(stage, kind);
   }
 }
 function jsonProbe(run, stage, args) {
-  try { return JSON.parse(runProbe(run, stage, args)); } catch { throw probeError(stage); }
+  const text = runProbe(run, stage, args);
+  try { return JSON.parse(text); } catch { throw probeError(stage); }
 }
 function targetAddress(env) {
   const ip = env.TS_PI_IP;
@@ -57,9 +61,11 @@ function targetAddress(env) {
   if (isIP(ip) !== 4 || octets[0] !== 100 || octets[1] < 64 || octets[1] > 127) throw probeError('pi-address-configuration');
   return ip;
 }
-async function waitForReadiness(probe, {sleep, warn}, label) {
+async function waitForReadiness(probe, {sleep, warn, retrySession}, label) {
   for (let attempt = 1; attempt <= READINESS_ATTEMPTS; attempt++) {
     try { return probe(); } catch (error) {
+      // An actual timeout belongs to the single session retry, not the readiness loop.
+      if (retrySession && error.code === 'NETWORK_TIMEOUT') throw error;
       const stage = error.probeStage || 'readiness';
       if (attempt === READINESS_ATTEMPTS)
         throw new Error('Pi ' + label + ' failed after ' + attempt + ' attempts (stage: ' + stage + '); connection details withheld.');
@@ -90,7 +96,7 @@ async function probeSession(keepExitNode, options = {}) {
     if (!candidate.ID) throw probeError('pi-peer-identity');
     runProbe(run, 'pi-peer-ping', ['tailscale', 'ping', '--c=2', '--timeout=5s', '--until-direct=false', ip]);
     return candidate;
-  }, {sleep, warn}, 'readiness');
+  }, {sleep, warn, retrySession: keepExitNode}, 'readiness');
   let failure;
   try {
     const setArgs = ['sudo', 'tailscale', 'set'];
@@ -101,7 +107,7 @@ async function probeSession(keepExitNode, options = {}) {
       if (!active?.Online || active.ID !== peer.ID) throw probeError('selected-exit-node-identity');
       const routes = jsonProbe(run, 'internet-route', ['ip', '-j', 'route', 'get', '1.1.1.1']);
       if (!Array.isArray(routes) || !routes.some(r => r.dev === 'tailscale0')) throw probeError('internet-route-tailscale0');
-    }, {sleep, warn}, 'route readiness');
+    }, {sleep, warn, retrySession: keepExitNode}, 'route readiness');
     if (keepExitNode) {
       const trace = runProbe(run, 'pi-egress-https', ['curl', '-4', '--fail', '--silent', '--show-error', '--max-time', '25', 'https://www.cloudflare.com/cdn-cgi/trace'], 30000);
       const egress = /^ip=(.+)$/m.exec(trace)?.[1];
@@ -122,8 +128,9 @@ async function probeSession(keepExitNode, options = {}) {
     if (!keepExitNode || failure) {
       try { runProbe(run, 'runner-route-restore', ['sudo', 'tailscale', 'set', '--exit-node=']); }
       catch (error) {
-        if (failure) warn(error.message);
-        else failure = error;
+        if (failure) warn(failure.message);
+        // Never take a fresh baseline on a route that may still use the Pi.
+        failure = error;
       }
     }
   }
@@ -131,7 +138,33 @@ async function probeSession(keepExitNode, options = {}) {
   info(keepExitNode ? 'Pi egress verified: tailnet route, changed IPv4, Vietnam location and Rewards HTTPS; IP withheld' : 'Pi session: route, exit node and HTTPS PASS');
 }
 async function check(options) { return probeSession(false, options); }
-async function enter(options) { return probeSession(true, options); }
+// The worker reserves its daily attempt only after this check succeeds.
+async function enter(options = {}) {
+  const sleep = options.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+  const now = options.now || (() => performance.now());
+  const run = options.run || command;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const deadline = now() + 120000;
+    const boundedRun = (args, timeout = 15000) => {
+      // Cleanup must still run if the attempt has exhausted its time budget.
+      if (args.includes('--exit-node=')) return run(args, timeout);
+      const remaining = Math.floor(deadline - now());
+      if (remaining <= 0) throw Object.assign(new Error('Probe deadline'), {code: 'ETIMEDOUT'});
+      return run(args, Math.min(timeout, remaining));
+    };
+    try {
+      return await probeSession(true, {...options, run: boundedRun});
+    } catch (error) {
+      if (error.code !== 'NETWORK_TIMEOUT' || error.probeStage === 'runner-route-restore') throw error;
+      if (attempt === 2) {
+        if (!error.message.includes('NETWORK_TIMEOUT')) error.message = 'NETWORK_TIMEOUT: ' + error.message;
+        throw error;
+      }
+      (options.warn || console.warn)('Pi network timeout at ' + error.probeStage + '. Retrying once in 15 seconds.');
+      await sleep(15000);
+    }
+  }
+}
 function leave() {
   runProbe(command, 'runner-route-restore', ['sudo', 'tailscale', 'set', '--exit-node=']);
 }
