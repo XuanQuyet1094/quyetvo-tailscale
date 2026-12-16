@@ -1,9 +1,6 @@
 name: Pi network diagnostics
 
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/network-diagnostics.yml']
   workflow_dispatch:
     inputs:
       check_type:
@@ -530,39 +527,3 @@ jobs:
           ACCOUNT_5_EMAIL: ${{ secrets.ACCOUNT_5_EMAIL }}
           ACCOUNT_6_EMAIL: ${{ secrets.ACCOUNT_6_EMAIL }}
         run: node .github/scripts/rewards-runner.cjs summary
-
-  network_check_once:
-    name: Verify Pi exit node only
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == '6486d1f1d9aa0ff7b1ab514e1c6742cc29b6e34f' && github.run_attempt == '1'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: automation
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - name: Join tailnet with trusted OIDC workflow
-        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
-        with:
-          oauth-client-id: ${{ secrets.TS_OIDC_CLIENT_ID }}
-          audience: ${{ secrets.TS_OIDC_AUDIENCE }}
-          tags: tag:ci-network-test
-          args: --accept-dns=false
-          use-cache: 'false'
-          retry: '2'
-          timeout: '2m'
-          log-mode: quiet
-      - name: Select and verify Pi exit node
-        timeout-minutes: 7
-        env:
-          TS_PI_IP: ${{ secrets.TS_PI_IP }}
-        run: node automation/.github/scripts/pi-session.cjs enter
-      - name: Restore runner routing
-        if: always()
-        run: |
-          if command -v tailscale >/dev/null 2>&1; then
-            sudo tailscale set --exit-node=
-          fi
