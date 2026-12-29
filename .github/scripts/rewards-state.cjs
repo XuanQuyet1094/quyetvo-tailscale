@@ -313,6 +313,7 @@ async function finish() {
   catch { console.error('Private bot log upload failed; private status will still be saved.'); }
   state[ctx.mode] = {...entry, ...stateResult(result), ...(ctx.mode === 'app-test' ? {checkInVerified: result.appCheckInVerified === true} : {}), ...(ctx.mode === 'app-auth-probe' ? {authVerified: result.appAuthVerified === true} : {}), ...(logPath ? {logPath} : {}), ...(setupLogPath ? {setupLogPath} : {}), finishedAt: new Date().toISOString()};
   if (result.tasks) state[ctx.mode].tasks = taskStatus.tasks(result.tasks);
+  if (result.keepProgress) state[ctx.mode].keepProgress=taskStatus.keepProgress(result.keepProgress);
   state[ctx.mode].requiredTasks=taskStatus.completion(result.tasks,result.requiredTasks).required;
   state[ctx.mode].completion=taskStatus.completion(result.tasks,result.requiredTasks);
   state[ctx.mode].timings=require('./rewards-performance.cjs').normalize(result.timings);
@@ -373,6 +374,7 @@ function safeReport(value, slot, date) {
     finalBalance: metric(value.finalBalance, true),
     errorCode: typeof value.errorCode === 'string' && /^[A-Z_0-9]{1,50}$/.test(value.errorCode) ? value.errorCode : null,
     tasks: taskStatus.tasks(value.tasks), requiredTasks:taskStatus.completion(value.tasks,value.requiredTasks).required,
+    ...(taskStatus.keepProgress(value.keepProgress) ? {keepProgress:taskStatus.keepProgress(value.keepProgress)} : {}),
     completion:taskStatus.completion(value.tasks,value.requiredTasks),
     timings:require('./rewards-performance.cjs').normalize(value.timings),
     quotaDiagnostics:(Array.isArray(value.quotaDiagnostics)?value.quotaDiagnostics:[]).map(require('./rewards-search-evidence.cjs').diagnostic).filter(Boolean).slice(-40),

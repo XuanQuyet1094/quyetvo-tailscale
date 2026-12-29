@@ -10,6 +10,22 @@ function merge(previous, next) {
   return current;
 }
 const labels={complete:'✅ Hoàn thành',missing:'⚠️ Còn thiếu',unknown:'❔ Chưa xác minh'};
+function keepProgress(value) {
+  if (!value || value.unavailable) return null;
+  const {earned,max,full,remaining,clicked}=value;
+  if (![earned,max,remaining,clicked].every(n=>Number.isSafeInteger(n)&&n>=0) ||
+      max<1 || max>99999 || earned>99999 || typeof full!=='boolean' ||
+      (earned>max && !full) || remaining>200 || clicked>200) return null;
+  return {earned,max,full,remaining,clicked};
+}
+function keepLine(status,value) {
+  const progress=keepProgress(value);
+  const label='🎯 <b>Keep earning:</b> '+labels[status];
+  if (!progress) return label;
+  const {earned,max,remaining,clicked}=progress;
+  return label+' · '+earned+'/'+max+' điểm'+(remaining?' · Còn '+remaining+' thẻ':'')+
+    (clicked?' · Đã bấm '+clicked:'');
+}
 const workerKeys={keepEarning:'doMorePromotions',dailySet:'doDailySet',appCheckIn:'doDailyCheckIn',readToEarn:'doReadToEarn',mobileSearch:'doMobileSearch',desktopSearch:'doDesktopSearch'};
 function required(mode,cfg) {
  const scoped={test:['dailySet'],'app-test':['appCheckIn'],'app-read-test':['readToEarn'],diagnostic:[],'app-auth-probe':[]};
@@ -38,4 +54,4 @@ function lines(value,search,evidence,compact=false) {
       ['🔎 <b>Tìm kiếm:</b> Điện thoại '+labels[t.mobileSearch]+' · Máy tính '+labels[t.desktopSearch]])
   ];
 }
-module.exports={keys,tasks,merge,lines,required,completion,completionLabels,review};
+module.exports={keys,tasks,merge,lines,required,completion,completionLabels,review,keepProgress,keepLine};

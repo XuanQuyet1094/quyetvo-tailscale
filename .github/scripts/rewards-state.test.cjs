@@ -213,13 +213,16 @@ test('private reports stay scoped to this run and never contain identity', async
       return {ok:files.has(route),status:files.has(route)?200:404,json:async()=>files.get(route)};
     };
     await savePrivateReport({accountId:1,date:'2026-10-06',status:'completed',pointsEarned:0,
-      initialBalance:100,finalBalance:100,email:'private@example.test',token:'do-not-store'});
+      initialBalance:100,finalBalance:100,email:'private@example.test',token:'do-not-store',
+      keepProgress:{earned:50,max:49,full:true,remaining:0,clicked:4,href:'do-not-store'}});
     const stored = JSON.parse(Buffer.from([...files.values()][0].content,'base64').toString());
     assert.equal(stored.pointsEarned,0);
     assert.equal(stored.email,undefined);
     assert.equal(stored.token,undefined);
     const reports = await readPrivateReports({account_1:{result:'success'},account_2:{result:'success'}});
     assert.equal(JSON.parse(reports.account_1.outputs.result).finalBalance,100);
+    assert.deepEqual(JSON.parse(reports.account_1.outputs.result).keepProgress,
+      {earned:50,max:49,full:true,remaining:0,clicked:4});
     assert.equal(reports.account_2.outputs.result,'');
     assert.ok(routes.filter(x=>x.includes('/reports/')).every(x=>x.includes('/run-123-attempt-2/')));
     process.env.GITHUB_RUN_ATTEMPT='3';

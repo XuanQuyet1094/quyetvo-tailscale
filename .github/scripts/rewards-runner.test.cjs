@@ -57,6 +57,29 @@ test('v5 child events reach private Telegram reporting without a legacy recovery
  assert.equal(r.result.tasks.mobileSearch,'unknown');assert.equal(r.result.searchQuota,'unknown');
  assert.ok(!r.privateLog.includes('synthetic-password'));assert.ok(!r.privateLog.includes('test@example.invalid'));
 });
+test('Keep earning trusts only this account and run, never credits clicks as balance or global completion', async t => {
+  const date=new Date(Date.now()+7*3600000).toISOString().slice(0,10);
+  t.mock.method(Date,'now',()=>Date.parse(date+'T05:00:00Z'));
+  const data={schema:1,runId:date+':2:88',date,accountId:2,earned:30,max:49,remaining:4,clicked:2,full:false};
+  const event={version:2,user:'test@example.invalid',runId:data.runId,ts:date+'T05:00:01Z',platform:'MAIN',
+    title:'ACCOUNT-END',level:'info',message:'ok',data:{kind:'account',status:'completed',pointsKnown:true,
+    initialPoints:1000,currentBalance:1065,completion:{completed:[]}}};
+  const execute=async entries=>fakeBot(`
+    for(const entry of ${JSON.stringify(entries)}) console.log('KEEP_EARNING_EVIDENCE '+JSON.stringify(entry));
+    console.log('__REWARDS_EVENT__ '+JSON.stringify(${JSON.stringify(event)}));`,
+    {env:{RUN_DATE:date,GITHUB_RUN_ID:'88'}});
+  const full={...data,earned:50,remaining:0,full:true,clicked:4};
+  const partial=await execute([data,{...full,accountId:3},{...full,runId:'old'},{...full,date:'2020-01-01'}]);
+  assert.equal(partial.result.tasks.keepEarning,'missing');
+  assert.equal(partial.result.pointsEarned,65);
+  assert.match(api.accountMessage(partial.result),/Keep earning:.*Còn thiếu · 30\/49 điểm · Còn 4 thẻ · Đã bấm 2/);
+  const done=await execute([full]);
+  assert.equal(done.result.tasks.keepEarning,'complete');
+  assert.equal(done.result.tasks.dailySet,'unknown');
+  assert.match(api.accountMessage(done.result),/Keep earning:.*Hoàn thành · 50\/49 điểm · Đã bấm 4/);
+  assert.equal((await execute([{...full,remaining:1}])).result.tasks.keepEarning,'missing');
+  assert.equal((await execute([{...full,full:false}])).result.tasks.keepEarning,'unknown');
+});
 test('successful child yields verified balance and Daily Set completion', async () => {
   const result = await fakeBot(`console.log('private: synthetic-password');
     console.log('DAILY_SET_VERIFICATION ' + JSON.stringify({state:'complete',total:3,completed:3,remaining:0}));

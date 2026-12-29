@@ -120,6 +120,7 @@ function childEnvironment(source, id) {
     [`ACCOUNT_${id}_PROXY_HTTP`]: 'false',
     REWARDS_APP_AUTH_PROBE: source.RUN_MODE === 'app-auth-probe' ? 'true' : 'false',
     REWARDS_READING_CREDITED_THIS_RUN: '0',
+    REWARDS_KEEP_EARNING_UI: ['morning','retry','reconcile'].includes(source.RUN_MODE) ? '1' : '0',
     REWARDS_CONTROL_EVENTS: '1',
     REWARDS_RUN_ID: `${source.RUN_DATE}:${id}:${source.GITHUB_RUN_ID || 'local'}`,
     REWARDS_ACCOUNT_IDS: String(id),
@@ -263,6 +264,7 @@ async function runAccount(options = {}) {
   const stages=performance.collector();
   const requested=taskStatus.required(source.RUN_MODE,read(path.join(source.BOT_DIR,'config.example.json')));
   const quotaDiagnostics=[];
+  let keepProgress=null;
   function persist(code, signal) {
     if (v5Seen) {
       if (v5.state.result) last = v5.state.result;
@@ -292,6 +294,11 @@ async function runAccount(options = {}) {
     const visualEnabled = read(path.join(source.BOT_DIR,'config.json'))?.workers?.doVisualSearch;
     result.visualSearch = visualEnabled === false
       ? visualSearch.normalize({status:'disabled',reason:'disabled'}) : visualSearch.normalize(v5.state.visualSearch);
+    if (keepProgress) {
+      result.keepProgress=keepProgress;
+      verifiedTasks.keepEarning=keepProgress.remaining>0 || keepProgress.earned<keepProgress.max
+        ? 'missing' : keepProgress.full ? 'complete' : 'unknown';
+    }
     result.tasks = verifiedTasks;
     result.searchEvidence = searchEvidence.normalize({...observedSearch,pendingBefore,claimReceived:hasClaim?claimReceived:null});
     result.tasks = searchEvidence.applyTasks(result.tasks,result.searchEvidence);
@@ -380,6 +387,15 @@ async function runAccount(options = {}) {
         logTruncated = true;
       }
       // Raw bot lines stay off public Actions logs; only fixed-label diagnostics are reported.
+      if (name==='stdout' && line.startsWith('KEEP_EARNING_EVIDENCE ') && line.length<=16384) {
+        try {
+          const e=JSON.parse(line.slice('KEEP_EARNING_EVIDENCE '.length));
+          if (e.schema===1 && e.accountId===id && e.date===source.RUN_DATE &&
+              e.runId===`${source.RUN_DATE}:${id}:${source.GITHUB_RUN_ID || 'local'}`)
+            keepProgress=taskStatus.keepProgress(e);
+        } catch {}
+        return;
+      }
       const native = v5.accept(line);
       if (native) { v5Seen=true; line=native.line; }
       diagnose(line);
@@ -499,7 +515,7 @@ function reportLines(r) {
   const t = reportTasks(r), e = searchEvidence.normalize(r.searchEvidence);
   const labelFor = state => ({complete:'✅ Hoàn thành',missing:'⚠️ Còn thiếu',unknown:'❔ Chưa xác minh'}[state]);
   const out = [
-    '🎯 <b>Keep earning:</b> ' + labelFor(t.keepEarning),
+    taskStatus.keepLine(t.keepEarning,r.keepProgress),
     '🔥 <b>Daily Set:</b> ' + labelFor(t.dailySet),
     '📱 <b>App check-in:</b> ' + labelFor(t.appCheckIn),
     '📰 <b>Read to Earn:</b> ' + labelFor(t.readToEarn)
@@ -587,7 +603,7 @@ async function prepareReport() {
   const output = {accountId: id, date: r.date, status: r.status, pointsEarned: r.pointsEarned,
     initialBalance: r.initialBalance, finalBalance: r.finalBalance, errorCode: r.errorCode, appCheckIn: r.appCheckIn,
     nativeStatus:r.nativeStatus, visualSearch:visualSearch.normalize(r.visualSearch), tasks: r.tasks, requiredTasks:r.requiredTasks, completion:r.completion, timings:r.timings, quotaDiagnostics:r.quotaDiagnostics, searchExecution:r.searchExecution,
-    readingPoints: r.readingPoints, searchPoints:r.searchPoints, dailySearch:r.dailySearch, searchEvidence:r.searchEvidence};
+    keepProgress:r.keepProgress, readingPoints: r.readingPoints, searchPoints:r.searchPoints, dailySearch:r.dailySearch, searchEvidence:r.searchEvidence};
   await require('./rewards-state.cjs').savePrivateReport(output);
   if (!['morning','retry','reconcile'].includes(process.env.RUN_MODE)) await require('./rewards-operations.cjs').enqueue(`account-${id}`,
     accountMessage(r, process.env.ACCOUNT_EMAIL, process.env.RUN_URL));
