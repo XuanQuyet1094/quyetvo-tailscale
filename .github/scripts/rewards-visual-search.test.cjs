@@ -126,3 +126,28 @@ test('machine event reaches local result, private sanitizer and Telegram without
  } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });
 
+test('missing activation data is not a search attempt, including after private report normalization',()=>{
+ for(const reason of ['activation-data-unavailable','activation-metadata-missing']){
+  const c=collector(env,1);
+  c.accept(event(activity({status:'unconfirmed',reason,activation:{attempted:false},pointsKnown:false})));
+  const result=safeReport({accountId:1,date:env.RUN_DATE,status:'completed',visualSearch:c.state.visualSearch},1,env.RUN_DATE);
+  assert.equal(result.visualSearch.attempted,false);
+  assert.match(visual.line(result.visualSearch),/Chưa chạy.*kích hoạt/);
+  assert.doesNotMatch(visual.line(result.visualSearch),/Đã thử|hoàn thành/);
+ }
+});
+test('missing activation does not erase real attempt or verified completion',()=>{
+ const missing=activity({status:'unconfirmed',reason:'activation-data-unavailable'});
+ const c=collector(env,1);
+ c.accept(event(null,'DESKTOP',{title:'VISUAL-SEARCH',message:'Starting daily Visual Search'}));
+ c.accept(event(missing));
+ assert.match(visual.line(c.state.visualSearch),/Đã thử/);
+ c.accept(event(activity())); c.accept(event(missing));
+ assert.equal(c.state.visualSearch.status,'complete');
+});
+test('an activation attempt alone is not a visual search',()=>{
+ const c=collector(env,1);
+ c.accept(event(activity({status:'unconfirmed',reason:'activation-data-unavailable',activation:{attempted:true}})));
+ assert.match(visual.line(c.state.visualSearch),/kích hoạt/);
+ assert.doesNotMatch(visual.line(c.state.visualSearch),/Đã thử|Chưa chạy/);
+});
