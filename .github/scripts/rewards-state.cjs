@@ -62,6 +62,20 @@ function dailyTaskReview(state) {
   }
   return {tasks:value,...taskStatus.completion(value)};
 }
+// Scheduled recovery has its own policy, independent of same-run retryability.
+function scheduledRecovery(state, ctx) {
+  if (!state || state.schema !== 1 || state.date !== ctx.date || state.accountId !== ctx.slot ||
+      !['retry','reconcile'].includes(ctx.mode) || state[ctx.mode]) return false;
+  const locked = entry => entry?.errorCode === 'ACCOUNT_LOCKED' ||
+    entry?.diagnostic?.loginState === 'ACCOUNT_LOCKED' || entry?.diagnostic?.errors?.includes('ACCOUNT_LOCKED');
+  for (const entry of Object.values(state)) {
+    if (entry?.status === 'running' || locked(entry) ||
+        (Array.isArray(entry?.history) && entry.history.some(locked))) return false;
+  }
+  if (ctx.mode === 'reconcile') return true;
+  return !state.morning || state.morning.status === 'failed' ||
+    (state.morning.status === 'completed' && ['incomplete','unverified'].includes(dailyTaskReview(state).status));
+}
 function eligible(state, date, slot) {
   return Boolean(state && state.schema === 1 && state.date === date && state.accountId === slot &&
     !hasBlockedAttempt(state) && !state.retry &&
@@ -178,13 +192,12 @@ async function claim() {
   if (['retry', 'reconcile'].includes(ctx.mode)) {
     state.dailyReview = await dailyPointsReview(state, ctx);
   }
-  if (['morning','retry','reconcile'].includes(ctx.mode) && !state[ctx.mode] && !hasBlockedAttempt(selection))
-    state.searchReview = await dailySearchReview(state,ctx);
-  if (ctx.mode === 'reconcile' && (state.reconcile || Object.values(selection).some(entry =>
-      entry && typeof entry === 'object' && (entry.status === 'running' ||
-      [entry.errorCode, ...(entry.diagnostic?.errors || [])].some(label => blocked.has(label)))))) {
-    output('run', 'false'); console.log('Skipped: an attempt is active, blocked, or already reserved.'); return;
+  if (['retry','reconcile'].includes(ctx.mode) && !scheduledRecovery(state,ctx)) {
+    output('run', 'false'); console.log('Skipped: locked, active, reserved or no recovery needed.'); return;
   }
+  if (['morning','retry','reconcile'].includes(ctx.mode) && !state[ctx.mode] &&
+      (ctx.mode !== 'morning' || !hasBlockedAttempt(selection)))
+    state.searchReview = await dailySearchReview(state,ctx);
   let testLog = '';
   if (ctx.mode === 'test' && state.test && /^\d+$/.test(state.test.runId || '') && /^\d+$/.test(state.test.runAttempt || '')) {
     const saved = await api('/contents/logs/' + ctx.date + '/account-' + ctx.slot + '-run-' + state.test.runId + '-attempt-' + state.test.runAttempt + '.log?ref=' + BRANCH, {}, true);
@@ -195,7 +208,6 @@ async function claim() {
   if ((ctx.mode === 'app-auth-probe' && (ctx.slot !== 1 || (state['app-auth-probe'] &&
         (state['app-auth-probe'].status === 'running' || state['app-test']?.checkInVerified === true ||
          (state['app-auth-probe'].history || []).length >= 5)))) ||
-      (ctx.mode === 'retry' && !eligible(selection, ctx.date, ctx.slot)) ||
       (ctx.mode === 'morning' && state.morning) ||
       (ctx.mode === 'test' && !eligibleTest(state, ctx.slot, testLog)) ||
       (ctx.mode === 'app-read-test' && (![1,3].includes(ctx.slot) || (state['app-read-test'] &&
