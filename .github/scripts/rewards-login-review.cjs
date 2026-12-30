@@ -24,6 +24,10 @@ function readEvents(entry, text, date, slot) {
   });
 }
 function confirmedDashboard503(entry, text, date, slot) {
+  return dashboardFailure(entry, text, date, slot, false);
+}
+
+function dashboardFailure(entry, text, date, slot, dualFetch) {
   const errors = entry?.diagnostic?.errors;
   if (entry?.status !== 'failed' || !['AUTH_REQUIRED','DASHBOARD_UNAVAILABLE'].includes(entry.errorCode) ||
       !/^\d+$/.test(entry.runId || '') || !/^\d+$/.test(entry.runAttempt || '') ||
@@ -34,7 +38,11 @@ function confirmedDashboard503(entry, text, date, slot) {
   if (events[end]?.data?.status !== 'failed' ||
       events[end].data.reason !== 'Failed to acquire rewards context: Rewards dashboard did not render (no section#dailyset) - likely a login/redirect issue, aborting') return false;
   // Reject conflicting proof even when a service reports it as a warning.
-  if (events.some(e => ['warn','error'].includes(e.level) &&
+  const resolvedWait = (e, index) => dualFetch && e.level === 'warn' && e.title === 'LOGIN' &&
+    e.message === 'Unknown state at login.live.com/ppsecure/post.srf, waiting' &&
+    events.slice(index + 1, end).some(x => x.platform === e.platform &&
+      x.title === 'LOGIN' && x.message === 'Successfully logged in');
+  if (events.some((e, index) => ['warn','error'].includes(e.level) && !resolvedWait(e, index) &&
       /Microsoft login error|TOTP|OTP|authenticator|ACCOUNT_LOCKED|AUTH_REQUIRED|AUTH_METHOD_UNAVAILABLE|RECOVERY_EMAIL_REQUIRED|recovery email|serviceAbuse|Fraud_UserWarning|invalid password|(?:status(?:=| code | )|HTTP[_ ])40[13]|Could not verify Bing session|Unknown state at login\.|navigated away from the target origin/i.test(e.message || ''))) return false;
   return ['MOBILE','DESKTOP'].some(platform => {
     const same = events.slice(0, end).filter(e => e.platform === platform);
@@ -49,7 +57,10 @@ function confirmedDashboard503(entry, text, date, slot) {
       const match = /^Failed to fetch (\/earn|\/dashboard) HTML \| (status=(\d+)|error=)/.exec(e.message || '');
       if (e.title === 'BOOTSTRAP' && match && Date.parse(e.ts) >= loginAt &&
           Date.parse(e.ts) <= Date.parse(same[terminal].ts) && Date.parse(same[terminal].ts) <= Date.parse(events[end].ts))
-        latest.set(match[1], match[3]);
+        latest.set(match[1], match[3] || (/error=In-page fetch failed for .*Failed to fetch/.test(e.message) ? 'fetch' : 'other'));
+    }
+    if (dualFetch) {
+      return latest.get('/earn') === 'fetch' && latest.get('/dashboard') === 'fetch';
     }
     // A partial outage is sufficient only with successful login on that platform,
     // an explicit 503 and the exact terminal bootstrap failure; missing DOM alone is not.
@@ -105,7 +116,8 @@ async function selectionView(state, ctx, readLog) {
         !/^\d+$/.test(entry.runId || '') || !/^\d+$/.test(entry.runAttempt || '')) continue;
     const log = await readLog(entry);
     const code = confirmedFormTimeout(entry, log, ctx.date, ctx.slot) ? 'LOGIN_TRANSIENT_ERROR' :
-      confirmedDashboard503(entry, log, ctx.date, ctx.slot) ? 'HTTP_503' : null;
+      confirmedDashboard503(entry, log, ctx.date, ctx.slot) ? 'HTTP_503' :
+      dashboardFailure(entry, log, ctx.date, ctx.slot, true) ? 'LOGIN_TRANSIENT_ERROR' : null;
     if (code) view = {...view, [mode]: {...entry, errorCode:code, retryable:true}};
   }
   return view;
