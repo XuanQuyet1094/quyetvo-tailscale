@@ -397,7 +397,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ secrets.REWARDS_SOURCE_REPO }}
-          ref: e3df420d941c4ed87a7c08684605d3c4f815bb86
+          ref: f495ef3919ab2dbf9a89a6d3e829958008e34461
           path: bot
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
           persist-credentials: false
