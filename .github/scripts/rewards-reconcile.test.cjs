@@ -39,7 +39,7 @@ test('Telegram repair separates platform status and never promotes an unknown qu
  assert.ok(!message.includes('chỉ tìm kiếm khi Microsoft xác nhận quota còn thiếu'));
  }finally{if(previous===undefined)delete process.env.RUN_MODE;else process.env.RUN_MODE=previous;}
 });
-test('repair reserves one attempt per day, blocks running/auth failures and subtracts only reading receipts',async t=>{
+test('repair reserves one attempt per day, blocks active or locked accounts and retries auth failures and subtracts only reading receipts',async t=>{
  t.mock.method(Date,'now',()=>Date.parse('2026-10-07T18:17:00+07:00'));
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'repair-state-')),previous={...process.env},oldFetch=global.fetch;
  let state={schema:1,date:'2026-10-07',accountId:2,morning:{status:'completed',runId:'100',runAttempt:'1'}},puts=0;
@@ -55,9 +55,13 @@ test('repair reserves one attempt per day, blocks running/auth failures and subt
  await claim();assert.equal(puts,1);let budget=JSON.parse(fs.readFileSync(path.join(dir,'rewards-private/reading-budget.json')));
  assert.equal(budget.points,0);assert.equal(budget.verified,true);await claim();assert.equal(puts,1);
  delete state.reconcile;state.morning.status='running';await claim();assert.equal(puts,1);
- state.morning.status='failed';state.morning.errorCode='TOTP_REJECTED';await claim();assert.equal(puts,1);
+ state.morning.status='failed';state.morning.errorCode='ACCOUNT_LOCKED';await claim();assert.equal(puts,1);
+ state.morning.errorCode='TOTP_REJECTED';state.morning.retryable=false;
+ state.retry={status:'failed',errorCode:'AUTH_METHOD_UNAVAILABLE',retryable:false};
+ await claim();assert.equal(puts,2);await claim();assert.equal(puts,2);
+ delete state.retry;delete state.reconcile;
  state.morning.status='completed';delete state.morning.errorCode;delete report.readingPoints;
- await claim();assert.equal(puts,2);budget=JSON.parse(fs.readFileSync(path.join(dir,'rewards-private/reading-budget.json')));
+ await claim();assert.equal(puts,3);budget=JSON.parse(fs.readFileSync(path.join(dir,'rewards-private/reading-budget.json')));
  assert.equal(budget.points,0);assert.equal(budget.verified,false);
  }finally{global.fetch=oldFetch;for(const key of Object.keys(process.env))if(!(key in previous))delete process.env[key];Object.assign(process.env,previous);fs.rmSync(dir,{recursive:true,force:true});}
 });
